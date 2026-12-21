@@ -1,4 +1,5 @@
 # Private / ephemeral evaluation artifacts & local commercial notes (NEVER commit)
+.venv/
 eval_store/
 state/
 docs/SUBMISSION_PACKET_STAGE1.md

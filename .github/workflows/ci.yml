@@ -13,10 +13,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install bubblewrap
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
-      - name: Run full Stage 0-2 adversarial & calibration test suite
-        run: PYTHONPATH=. python3 -m unittest discover -s tests -v
+      - name: Install bubblewrap and z3-solver
+        run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+          pip install z3-solver
+      - name: Run full Stage 0-3 adversarial, counterfactual, contract & Z3 suite
+        run: |
+          PYTHONPATH=. python3 -m unittest discover -s tests -v
+          python3 crux_cli.py formal-verify
       - name: Run counterfactual strategy lab & freshness audit
         run: |
           python3 crux_cli.py counterfactual

@@ -13,6 +13,7 @@ from crux.agents import REFERENCE_AGENTS
 from crux.authority import AuthorityPolicy, MinimumAuthoritySandbox
 from crux.continuity import ContinuityStore
 from crux.counterfactual import run_counterfactual_comparison
+from crux.formal_verify import run_formal_verification_suite
 from crux.harbor_export import export_harbor_task
 from crux.model_bench import ModelTarget, run_blind_benchmark
 from crux.runner import run_calibration_matrix
@@ -67,6 +68,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # 2.2 Version-Aware Evidence Freshness Audit
     sub.add_parser("freshness", help="Audit eval_store grades for FRESH vs STALE dependency fingerprints")
+
+    # 3.2 Targeted Z3 Formal Verification
+    sub.add_parser("formal-verify", help="Run targeted Z3 SMT bounded safety proofs & counterexample checks")
 
     args = parser.parse_args(argv)
     store = ContinuityStore(PROJECT_ROOT / "state")
@@ -217,6 +221,11 @@ def main(argv: list[str] | None = None) -> int:
         stale = sum(1 for r in rows if r["status"] == "STALE")
         print(json.dumps({"total": len(rows), "fresh": fresh, "stale": stale, "rows": rows}, indent=2))
         return 0
+
+    if args.group == "formal-verify":
+        report = run_formal_verification_suite()
+        print(json.dumps(report, indent=2))
+        return 0 if report["contracted_safe"]["status"] == "PROVED_SAFE_UNDER_MODEL" else 1
 
     return 2
 
