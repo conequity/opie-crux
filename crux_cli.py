@@ -18,6 +18,7 @@ from crux.formal_verify import run_formal_verification_suite
 from crux.harbor_export import export_harbor_task
 from crux.model_bench import ModelTarget, run_blind_benchmark
 from crux.optimizer import run_bounded_policy_optimization
+from crux.reproducer import run_buyer_demo, run_clean_reproduction
 from crux.runner import run_calibration_matrix
 from crux.scenarios import builtin_scenarios, concurrency_boundary_scenarios
 from crux.versioning import audit_eval_store_freshness
@@ -80,6 +81,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # 3.3 Bounded Policy Optimization (Uncontaminated Dev Selection + Locked Post-Selection Eval)
     sub.add_parser("optimize", help="Run Stage 3.3 uncontaminated policy optimization with fail-closed Z3 gate")
+
+    # Commercial / Reviewer 3-minute live demo & 1-command clean-checkout reproducer
+    sub.add_parser("demo", help="Run 5-second live bwrap reliability demo (lost-ACK, reconcile outage, concurrency race)")
+    sub.add_parser("reproduce", help="Run CPU-only clean-checkout reproducer and emit versioned evidence report")
 
     args = parser.parse_args(argv)
     store = ContinuityStore(PROJECT_ROOT / "state")
@@ -260,6 +265,15 @@ def main(argv: list[str] | None = None) -> int:
         dossier = run_bounded_policy_optimization(eval_store_dir=EVAL_STORE_DIR)
         print(json.dumps(dossier, indent=2))
         return 0 if dossier.get("promotion_approved") else 1
+
+    if args.group == "demo":
+        print(run_buyer_demo())
+        return 0
+
+    if args.group == "reproduce":
+        report = run_clean_reproduction(repo_root=PROJECT_ROOT, eval_store_dir=EVAL_STORE_DIR)
+        print(json.dumps(report, indent=2))
+        return 0 if report.get("all_checks_passed") else 1
 
     return 2
 

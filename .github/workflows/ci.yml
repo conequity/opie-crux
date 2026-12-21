@@ -21,9 +21,10 @@ jobs:
         run: |
           PYTHONPATH=. python3 -m unittest discover -s tests -v
           python3 crux_cli.py formal-verify
-      - name: Run P1.2 Concurrency Boundary, Counterfactual, Optimizer & Freshness Audits
+      - name: Run 1-command clean-checkout reproducer, buyer demo, counterfactual, optimizer & freshness audits
         run: |
-          python3 crux_cli.py concurrency-exp
+          python3 crux_cli.py demo
+          python3 crux_cli.py reproduce
           python3 crux_cli.py counterfactual
           python3 crux_cli.py optimize
           python3 crux_cli.py freshness

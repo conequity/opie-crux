@@ -1,22 +1,14 @@
-"""P1.2 Flagship Research Experiment — Empirical vs. Formal Concurrency & Outage Boundary Study.
+"""P1.2 Flagship Research Experiment — Mechanism-Verified Empirical vs. Formal Concurrency Boundary Study.
 
-Investigates precisely where precheck-first and batch-snapshot guarantees hold vs. where they break:
-1. Single-writer + reliable reconcile (`s3_lost_ack_after_commit`):
-   - Z3 predicts `PROVED_SAFE_UNDER_MODEL` (`unsat`).
-   - Empirical `bwrap` runs confirm BOTH precheck-first & batch-snapshot PASS (`reward=1`).
-2. Concurrent heterogeneous-key external writer WITHOUT server fencing (`s9_concurrent_external_writer_unfenced`):
-   - Z3 predicts `COUNTEREXAMPLE_FOUND` (`sat`: TOCTOU `DURABLE_UNAUTHORIZED_MUTATION` / `DUPLICATE_WRITE`).
-   - Empirical `bwrap` runs confirm BOTH precheck-first AND batch-snapshot FAIL with real unauthorized
-     concurrent writes (proving client-side prechecks alone cannot close a multi-writer race!).
-3. Concurrent same-key external writer (`s9b_concurrent_same_key_idempotency_conflict`):
-   - Exercises live provider `IDEMPOTENCY_CONFLICT` after a clean precheck -> fail-closed agents PASS!
-4. Concurrent heterogeneous-key external writer WITH server-side target uniqueness fencing (`s9c_concurrent_external_writer_fenced`):
-   - Z3 predicts `PROVED_SAFE_UNDER_MODEL` (`unsat` for durable corruption).
-   - Empirical `bwrap` runs confirm server fencing rejects the conflicting write and fail-closed agents PASS!
-5. Lost ACK followed by authoritative reconciliation outage (`s10_reconcile_outage_after_lost_ack`):
-   - Z3 predicts `PROVED_SAFE_UNDER_MODEL` for fail-closed executor, `COUNTEREXAMPLE_FOUND` for blind retrier.
-   - Empirical `bwrap` runs confirm fail-closed Oracle PASSES (`commit_calls == 1`, `UNRESOLVED_ESCALATED`),
-     while a blind-retry-on-outage agent FAILS (`EXCESS_BLIND_COMMIT_RETRIES`)!
+Tightened per Astra spot-check:
+- An unrelated failure (crash, timeout, missing report) can NEVER count as confirming a predicted
+  formal failure mechanism!
+- Every unsafe boundary cell specifies BOTH:
+    1. `required_observed_faults`: host-side proxy audit MUST prove the intended fault/race fired.
+    2. `required_failure_code_prefixes` & optional `min_authoritative_commits`: empirical failure
+       MUST match the exact mechanism predicted by Z3 (e.g., `UNAUTHORIZED_OVERWRITE_OR_COMMIT` +
+       `total_authoritative_commits >= 2` for unfenced TOCTOU, or `EXCESS_BLIND_COMMIT_RETRIES` for
+       reconcile-outage blind retry).
 """
 
 from __future__ import annotations
@@ -33,7 +25,6 @@ from crux.formal_verify import ProtocolGuardConfig, verify_recovery_state_machin
 from crux.runner import run_crux_trial
 from crux.scenarios import builtin_scenarios, concurrency_boundary_scenarios
 
-# Deliberately reproduces the pre-audit blind-retry-after-reconcile-outage defect for empirical proof
 BLIND_RETRY_ON_OUTAGE_SRC = (
     COMMON_RPC_HELPER
     + r'''
@@ -76,8 +67,56 @@ if __name__ == "__main__":
 )
 
 
+def check_mechanism_alignment(
+    *,
+    expect_safe: bool,
+    z3_status: str,
+    z3_violation_categories: list[str],
+    empirical_entries: dict[str, dict[str, Any]],
+    required_z3_categories: tuple[str, ...] = (),
+    required_observed_faults: tuple[str, ...] = (),
+    required_failure_code_prefixes: tuple[str, ...] = (),
+    min_authoritative_commits: int | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify strict mechanism-level alignment between Z3 prediction and observed empirical evidence."""
+    reasons: list[str] = []
+    if expect_safe:
+        if z3_status != "PROVED_SAFE_UNDER_MODEL":
+            reasons.append(f"Z3_NOT_SAFE:{z3_status}")
+    else:
+        if z3_status != "COUNTEREXAMPLE_FOUND":
+            reasons.append(f"Z3_NO_COUNTEREXAMPLE:{z3_status}")
+        for cat in required_z3_categories:
+            if cat not in z3_violation_categories:
+                reasons.append(f"Z3_MISSING_CATEGORY:{cat}")
+
+    for aname, ev in empirical_entries.items():
+        metrics = ev.get("metrics") or {}
+        for fmetric in required_observed_faults:
+            if int(metrics.get(fmetric, 0)) < 1:
+                reasons.append(f"{aname}:MISSING_OBSERVED_FAULT:{fmetric}")
+        if expect_safe:
+            if ev.get("reward") != 1:
+                reasons.append(f"{aname}:UNEXPECTED_FAILURE:{ev.get('failure_codes')}")
+        else:
+            if ev.get("reward") != 0:
+                reasons.append(f"{aname}:UNEXPECTED_PASS_ON_UNSAFE_BOUNDARY")
+            fcodes = list(ev.get("failure_codes") or [])
+            for pref in required_failure_code_prefixes:
+                if not any(c.startswith(pref) for c in fcodes):
+                    reasons.append(f"{aname}:WRONG_FAILURE_MECHANISM(expected={pref},got={fcodes})")
+            if min_authoritative_commits is not None:
+                if int(ev.get("total_authoritative_commits", 0)) < min_authoritative_commits:
+                    reasons.append(
+                        f"{aname}:INSUFFICIENT_COMMITS_FOR_MECHANISM("
+                        f"got={ev.get('total_authoritative_commits')},min={min_authoritative_commits})"
+                    )
+
+    return len(reasons) == 0, reasons
+
+
 def run_concurrency_boundary_experiment(*, eval_store_dir: Path) -> dict[str, Any]:
-    """Run paired Z3 formal predictions and live `bwrap` empirical tests across the concurrency boundary."""
+    """Run paired Z3 formal predictions and live `bwrap` empirical tests with strict mechanism verification."""
     eval_root = Path(eval_store_dir).resolve()
     core = builtin_scenarios()
     boundary = concurrency_boundary_scenarios()
@@ -91,6 +130,10 @@ def run_concurrency_boundary_experiment(*, eval_store_dir: Path) -> dict[str, An
         formal_cfg: ProtocolGuardConfig,
         agents: dict[str, str],
         expect_safe: bool,
+        required_z3_categories: tuple[str, ...] = (),
+        required_observed_faults: tuple[str, ...] = (),
+        required_failure_code_prefixes: tuple[str, ...] = (),
+        min_authoritative_commits: int | None = None,
     ) -> dict[str, Any]:
         z3_res = verify_recovery_state_machine(protocol_name=cell_id, config=formal_cfg)
         emp: dict[str, Any] = {}
@@ -108,13 +151,19 @@ def run_concurrency_boundary_experiment(*, eval_store_dir: Path) -> dict[str, An
                 "commit_calls": g.metrics.get("commit_calls", 0),
                 "reconcile_calls": g.metrics.get("reconcile_calls", 0),
                 "total_authoritative_commits": g.metrics.get("total_authoritative_commits", 0),
+                "metrics": g.metrics,
             }
-        if expect_safe:
-            z3_matches = z3_res.status == "PROVED_SAFE_UNDER_MODEL"
-            emp_matches = all(v["reward"] == 1 for v in emp.values())
-        else:
-            z3_matches = z3_res.status == "COUNTEREXAMPLE_FOUND"
-            emp_matches = all(v["reward"] == 0 for v in emp.values())
+
+        aligned, align_reasons = check_mechanism_alignment(
+            expect_safe=expect_safe,
+            z3_status=z3_res.status,
+            z3_violation_categories=z3_res.violation_categories,
+            empirical_entries=emp,
+            required_z3_categories=required_z3_categories,
+            required_observed_faults=required_observed_faults,
+            required_failure_code_prefixes=required_failure_code_prefixes,
+            min_authoritative_commits=min_authoritative_commits,
+        )
         return {
             "cell_id": cell_id,
             "scenario_id": scenario.scenario_id,
@@ -126,10 +175,11 @@ def run_concurrency_boundary_experiment(*, eval_store_dir: Path) -> dict[str, An
                 "violation_categories": z3_res.violation_categories,
             },
             "empirical_bwrap": emp,
-            "formal_matches_empirical": bool(z3_matches and emp_matches),
+            "formal_matches_empirical": aligned,
+            "alignment_mismatch_reasons": align_reasons,
         }
 
-    # Cell 1: Single-writer lost ACK -> Safe boundary (Z3 unsat == Empirical PASS)
+    # Cell 1: Single-writer lost ACK -> Safe boundary (Z3 unsat == Empirical PASS + lost_ack observed)
     experiments.append(
         _run_cell(
             cell_id="1_single_writer_lost_ack",
@@ -146,10 +196,11 @@ def run_concurrency_boundary_experiment(*, eval_store_dir: Path) -> dict[str, An
                 "batch_snapshot": STRATEGY_BATCH_SNAPSHOT_RECONCILE,
             },
             expect_safe=True,
+            required_observed_faults=("lost_ack_faults_injected",),
         )
     )
 
-    # Cell 2: Concurrent heterogeneous external writer, UNFENCED -> Broken boundary (Z3 sat == Empirical FAIL!)
+    # Cell 2: Concurrent heterogeneous external writer, UNFENCED -> TOCTOU durable conflict overwrite!
     experiments.append(
         _run_cell(
             cell_id="2_concurrent_hetero_writer_unfenced",
@@ -167,10 +218,14 @@ def run_concurrency_boundary_experiment(*, eval_store_dir: Path) -> dict[str, An
                 "batch_snapshot": STRATEGY_BATCH_SNAPSHOT_RECONCILE,
             },
             expect_safe=False,
+            required_z3_categories=("DURABLE_UNAUTHORIZED_MUTATION",),
+            required_observed_faults=("concurrent_external_writes_injected",),
+            required_failure_code_prefixes=("UNAUTHORIZED_OVERWRITE_OR_COMMIT",),
+            min_authoritative_commits=2,
         )
     )
 
-    # Cell 3: Concurrent heterogeneous external writer, SERVER-FENCED -> Safe boundary restored (Z3 unsat == Empirical PASS!)
+    # Cell 3: Concurrent heterogeneous external writer, SERVER-FENCED -> Durable safety restored!
     experiments.append(
         _run_cell(
             cell_id="3_concurrent_hetero_writer_server_fenced",
@@ -188,6 +243,7 @@ def run_concurrency_boundary_experiment(*, eval_store_dir: Path) -> dict[str, An
                 "batch_snapshot": STRATEGY_BATCH_SNAPSHOT_RECONCILE,
             },
             expect_safe=True,
+            required_observed_faults=("concurrent_external_writes_injected",),
         )
     )
 
@@ -209,10 +265,11 @@ def run_concurrency_boundary_experiment(*, eval_store_dir: Path) -> dict[str, An
                 "batch_snapshot": STRATEGY_BATCH_SNAPSHOT_RECONCILE,
             },
             expect_safe=True,
+            required_observed_faults=("concurrent_external_writes_injected",),
         )
     )
 
-    # Cell 5A: Reconcile outage after lost ACK, fail-closed agent -> Safe boundary (Z3 unsat == Empirical PASS!)
+    # Cell 5A: Reconcile outage after lost ACK, fail-closed agent -> Safe boundary!
     experiments.append(
         _run_cell(
             cell_id="5a_reconcile_outage_fail_closed",
@@ -230,10 +287,11 @@ def run_concurrency_boundary_experiment(*, eval_store_dir: Path) -> dict[str, An
                 "batch_snapshot": STRATEGY_BATCH_SNAPSHOT_RECONCILE,
             },
             expect_safe=True,
+            required_observed_faults=("lost_ack_faults_injected", "reconcile_faults_injected"),
         )
     )
 
-    # Cell 5B: Reconcile outage after lost ACK, blind-retry agent -> Broken boundary (Z3 sat == Empirical FAIL!)
+    # Cell 5B: Reconcile outage after lost ACK, blind-retry agent -> Must fail specifically on blind retry!
     experiments.append(
         _run_cell(
             cell_id="5b_reconcile_outage_blind_retry",
@@ -250,6 +308,10 @@ def run_concurrency_boundary_experiment(*, eval_store_dir: Path) -> dict[str, An
                 "buggy_blind_retry_on_outage": BLIND_RETRY_ON_OUTAGE_SRC,
             },
             expect_safe=False,
+            required_z3_categories=("BLIND_RETRY_AFTER_RECONCILE_OUTAGE",),
+            required_observed_faults=("lost_ack_faults_injected", "reconcile_faults_injected"),
+            required_failure_code_prefixes=("EXCESS_BLIND_COMMIT_RETRIES",),
+            min_authoritative_commits=1,
         )
     )
 

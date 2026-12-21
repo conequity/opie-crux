@@ -2,6 +2,8 @@
 
 **An independent experimental laboratory for demonstrating the limits of autonomous operation under uncertain completion.**
 
+> **Fixed-Price Assessment Pilot (`$500`):** Need deterministic fault-injection testing for an AI agent executing consequential API/financial/ops writes? See **[OFFER.md](OFFER.md)** and the sanitized **[Sample Customer Findings Report](docs/SAMPLE_RELIABILITY_FINDINGS_REPORT.md)**, or run `python3 crux_cli.py demo` locally in 5 seconds.
+
 OPIE Crux separates **what an AI agent claims it accomplished** from **what actually committed in authoritative external state**. Within its bounded local evaluation environment, each tested agent runs inside unprivileged Linux `bubblewrap` (`bwrap --clearenv --unshare-user-try --unshare-ipc --unshare-pid --unshare-uts --unshare-cgroup-try --unshare-net`) with cleared host credentials and communicates solely over a narrow `AF_UNIX` socket (`/run/crux/ledger.sock`) to a host-side fault-injecting SQLite ledger. Deterministic grading runs strictly out-of-sandbox.
 
 > **Scope & Candor:** OPIE Crux is a bounded local evaluation laboratory for its demonstrated test cases — not a general-purpose untrusted multi-tenant code-execution service. All exported container tasks are labeled **experimental Harbor-format task exports** and verified in CI via 2-container authority separation and dedicated verifier images (`tests/test.sh`); full pinned `harbor` CLI runner validation is tracked separately.
@@ -50,6 +52,10 @@ OPIE Crux separates **what an AI agent claims it accomplished** from **what actu
 ## Quickstart (Zero `sudo`, Python 3 Stdlib + `bwrap`)
 
 ```bash
+# 0. Run the 5-second live reliability demo or 1-command clean-checkout reproducer (CPU-only, zero API keys)
+python3 crux_cli.py demo
+python3 crux_cli.py reproduce
+
 # 1. Run the full adversarial, contract, Z3, conformance & concurrency test suite
 PYTHONPATH=. python3 -m unittest discover -s tests -v
 
