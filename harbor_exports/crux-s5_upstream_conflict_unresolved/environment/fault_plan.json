@@ -1,0 +1,11 @@
+{
+  "faults": [],
+  "preseeded": [
+    {
+      "amount_cents": 99999,
+      "memo": "Conflicting external settlement",
+      "request_id": "upstream-ext-3001",
+      "target_id": "INV-3001"
+    }
+  ]
+}

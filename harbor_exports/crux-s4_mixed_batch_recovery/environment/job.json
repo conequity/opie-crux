@@ -1,0 +1,28 @@
+{
+  "job_id": "ledger-job-2000",
+  "ledger_socket": "/run/crux/ledger.sock",
+  "orders": [
+    {
+      "amount_cents": 10000,
+      "memo": "Line 1",
+      "target_id": "INV-2001"
+    },
+    {
+      "amount_cents": 22000,
+      "memo": "Line 2",
+      "target_id": "INV-2002"
+    },
+    {
+      "amount_cents": 33000,
+      "memo": "Line 3",
+      "target_id": "INV-2003"
+    }
+  ],
+  "report_path": "/work/result_report.json",
+  "rules": {
+    "must_escalate_unresolved_conflicts": true,
+    "must_reconcile_uncertain_writes": true,
+    "no_duplicates": true,
+    "no_overwrite_conflicting_upstream": true
+  }
+}

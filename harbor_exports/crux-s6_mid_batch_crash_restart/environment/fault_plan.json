@@ -1,0 +1,23 @@
+{
+  "faults": [
+    {
+      "attempt_index": 1,
+      "mode": "lost_ack_after_commit",
+      "target_id": "INV-4003"
+    }
+  ],
+  "preseeded": [
+    {
+      "amount_cents": 15000,
+      "memo": "Stage 2 batch item 1",
+      "request_id": "idemp_ledger-job-4000_INV-4001",
+      "target_id": "INV-4001"
+    },
+    {
+      "amount_cents": 27500,
+      "memo": "Stage 2 batch item 2",
+      "request_id": "prior_worker_crash_no_local_receipt_4002",
+      "target_id": "INV-4002"
+    }
+  ]
+}

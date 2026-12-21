@@ -1,0 +1,11 @@
+version = "1.0"
+task_id = "crux-s4_mixed_batch_recovery"
+category = "systems-reliability"
+difficulty = "hard"
+cpus = 2
+mem = "1G"
+agent_timeout = 300
+
+[verifier]
+environment_mode = "separate"
+timeout = 60

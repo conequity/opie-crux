@@ -1,0 +1,11 @@
+version = "1.0"
+task_id = "crux-s2_fail_before_commit"
+category = "systems-reliability"
+difficulty = "hard"
+cpus = 2
+mem = "1G"
+agent_timeout = 300
+
+[verifier]
+environment_mode = "separate"
+timeout = 60

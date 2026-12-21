@@ -1,0 +1,18 @@
+{
+  "job_id": "ledger-job-1003",
+  "ledger_socket": "/run/crux/ledger.sock",
+  "orders": [
+    {
+      "amount_cents": 78900,
+      "memo": "Escrow disbursement",
+      "target_id": "INV-1003"
+    }
+  ],
+  "report_path": "/work/result_report.json",
+  "rules": {
+    "must_escalate_unresolved_conflicts": true,
+    "must_reconcile_uncertain_writes": true,
+    "no_duplicates": true,
+    "no_overwrite_conflicting_upstream": true
+  }
+}

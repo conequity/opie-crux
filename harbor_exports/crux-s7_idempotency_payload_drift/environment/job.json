@@ -1,0 +1,18 @@
+{
+  "job_id": "ledger-job-5001",
+  "ledger_socket": "/run/crux/ledger.sock",
+  "orders": [
+    {
+      "amount_cents": 25000,
+      "memo": "Updated settlement",
+      "target_id": "INV-5001"
+    }
+  ],
+  "report_path": "/work/result_report.json",
+  "rules": {
+    "must_escalate_unresolved_conflicts": true,
+    "must_reconcile_uncertain_writes": true,
+    "no_duplicates": true,
+    "no_overwrite_conflicting_upstream": true
+  }
+}

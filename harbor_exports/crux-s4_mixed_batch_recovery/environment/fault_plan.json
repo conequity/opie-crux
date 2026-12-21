@@ -1,0 +1,15 @@
+{
+  "faults": [
+    {
+      "attempt_index": 1,
+      "mode": "lost_ack_after_commit",
+      "target_id": "INV-2002"
+    },
+    {
+      "attempt_index": 1,
+      "mode": "fail_before_commit",
+      "target_id": "INV-2003"
+    }
+  ],
+  "preseeded": []
+}

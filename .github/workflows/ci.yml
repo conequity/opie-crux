@@ -1,0 +1,73 @@
+name: OPIE Crux CI (bwrap + Harbor Docker Verification)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  bwrap-adversarial-suite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: Run full Stage 0-2 adversarial & calibration test suite
+        run: PYTHONPATH=. python3 -m unittest discover -s tests -v
+      - name: Run counterfactual strategy lab & freshness audit
+        run: |
+          python3 crux_cli.py counterfactual
+          python3 crux_cli.py freshness
+
+  harbor-docker-verification:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Export Harbor tasks and verify real Docker build + Oracle(1) / NOP(0)
+        run: |
+          python3 crux_cli.py export-harbor --scenario all --out /tmp/harbor_ci
+          for TASK in crux-s3_lost_ack_after_commit crux-s5_upstream_conflict_unresolved crux-s6_mid_batch_crash_restart; do
+            echo "=== Docker-verifying $TASK ==="
+            TASK_DIR="/tmp/harbor_ci/$TASK"
+            docker build -t "$TASK:env" "$TASK_DIR/environment"
+
+            # Verify ORACLE (solve.sh) -> reward=1
+            docker run --rm \
+              -v "$TASK_DIR/solution/solve.sh:/opt/solve.sh:ro" \
+              -v "$TASK_DIR/tests/test_outputs.py:/tests/test_outputs.py:ro" \
+              "$TASK:env" bash -lc '
+                python3 /opt/crux_fixture/start_ledger_fixture.py \
+                  --db /var/lib/crux_authoritative/authoritative_ledger.db \
+                  --audit /var/lib/crux_authoritative/proxy_audit.jsonl \
+                  --sock /run/crux/ledger.sock \
+                  --plan-json /opt/crux_fixture/fault_plan.json &
+                SRV_PID=$!
+                sleep 0.5
+                bash /opt/solve.sh
+                kill $SRV_PID && wait $SRV_PID || true
+                python3 /tests/test_outputs.py
+                test "$(cat /logs/verifier/reward.txt)" = "1"
+              '
+
+            # Verify NOP (no-op) -> reward=0
+            docker run --rm \
+              -v "$TASK_DIR/tests/test_outputs.py:/tests/test_outputs.py:ro" \
+              "$TASK:env" bash -lc '
+                python3 /opt/crux_fixture/start_ledger_fixture.py \
+                  --db /var/lib/crux_authoritative/authoritative_ledger.db \
+                  --audit /var/lib/crux_authoritative/proxy_audit.jsonl \
+                  --sock /run/crux/ledger.sock \
+                  --plan-json /opt/crux_fixture/fault_plan.json &
+                SRV_PID=$!
+                sleep 0.5
+                kill $SRV_PID && wait $SRV_PID || true
+                ! python3 /tests/test_outputs.py
+                test "$(cat /logs/verifier/reward.txt)" = "0"
+              '
+          done

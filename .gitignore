@@ -1,0 +1,15 @@
+# Private / ephemeral evaluation artifacts & local commercial notes (NEVER commit)
+eval_store/
+state/
+docs/SUBMISSION_PACKET_STAGE1.md
+docs/COMMERCIAL_SPECS_STAGE0.md
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+.env
+*.key
+*.pem

@@ -1,0 +1,10 @@
+{
+  "faults": [
+    {
+      "attempt_index": 1,
+      "mode": "fail_before_commit",
+      "target_id": "INV-1002"
+    }
+  ],
+  "preseeded": []
+}

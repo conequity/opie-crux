@@ -1,0 +1,11 @@
+{
+  "faults": [],
+  "preseeded": [
+    {
+      "amount_cents": 19900,
+      "memo": "Original settlement",
+      "request_id": "idemp_ledger-job-5001_INV-5001",
+      "target_id": "INV-5001"
+    }
+  ]
+}
