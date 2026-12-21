@@ -187,6 +187,12 @@ class AuthoritativeLedgerServer:
         finally:
             conn.close()
         os.chmod(self.db_path, 0o600)
+        # Always initialize audit file (0600) so artifact handoff succeeds even on 0-RPC NOP runs
+        self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.audit_path.exists():
+            fd = os.open(str(self.audit_path), os.O_WRONLY | os.O_CREAT, 0o600)
+            os.close(fd)
+        os.chmod(self.audit_path, 0o600)
 
     def _audit(self, event: dict[str, Any]) -> None:
         event["ts"] = _utc_now()
