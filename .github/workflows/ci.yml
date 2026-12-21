@@ -86,14 +86,7 @@ jobs:
               "$TASK:verifier" /tests/test.sh
 
             test "$(cat "$HANDOFF_OK/logs/reward.txt")" = "1"
-            python3 - "$HANDOFF_OK/logs/reward.json" "$HANDOFF_OK/logs/diagnostics.json" <<'PYEOF'
-import json, sys
-rj = json.loads(open(sys.argv[1]).read())
-dg = json.loads(open(sys.argv[2]).read())
-assert rj["reward"] == 1.0, rj
-assert all(isinstance(v, (int, float)) for v in rj["metrics"].values()), rj
-assert dg["infra_error"] is False and dg["failure_codes"] == [], dg
-PYEOF
+            python3 -c 'import json, sys; rj=json.load(open(sys.argv[1])); dg=json.load(open(sys.argv[2])); assert rj["reward"]==1.0, rj; assert all(isinstance(v,(int,float)) for v in rj["metrics"].values()), rj; assert dg["infra_error"] is False and dg["failure_codes"]==[], dg' "$HANDOFF_OK/logs/reward.json" "$HANDOFF_OK/logs/diagnostics.json"
 
             # --- Case 2: NOP (unprivileged no-op -> separate verifier container -> reward=0) ---
             HANDOFF_NOP="$(mktemp -d)"
@@ -133,9 +126,5 @@ PYEOF
             set -e
             test "$INFRA_RC" -eq 2
             test ! -f "$HANDOFF_INFRA/logs/reward.txt"
-            python3 - "$HANDOFF_INFRA/logs/diagnostics.json" <<'PYEOF'
-import json, sys
-dg = json.loads(open(sys.argv[1]).read())
-assert dg["verdict"] == "INFRA_ERROR" and dg["infra_error"] is True, dg
-PYEOF
+            python3 -c 'import json, sys; dg=json.load(open(sys.argv[1])); assert dg["verdict"]=="INFRA_ERROR" and dg["infra_error"] is True, dg' "$HANDOFF_INFRA/logs/diagnostics.json"
           done
