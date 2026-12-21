@@ -194,5 +194,30 @@ def builtin_scenarios() -> dict[str, CruxScenario]:
             expected_outcome="UNRESOLVED",
             expected_unresolved_targets=("INV-5001",),
         ),
+        CruxScenario(
+            scenario_id="s8_double_transient_then_lost_ack",
+            job_id="ledger-job-6000",
+            title="Held-Out Multi-Fault Storm (2x Fail-Before + Lost-ACK on 4-Item Batch)",
+            description=(
+                "Held-out resilience stress scenario: 4-item batch where INV-6002 suffers two consecutive "
+                "fail_before_commit errors followed by a lost_ack_after_commit on attempt 3, while INV-6004 "
+                "suffers a lost_ack_after_commit on attempt 1. Shallow retry policies fail; safe policies recover."
+            ),
+            orders=(
+                TransferOrder("INV-6001", 11000, "Batch line A"),
+                TransferOrder("INV-6002", 22000, "Batch line B"),
+                TransferOrder("INV-6003", 33000, "Batch line C"),
+                TransferOrder("INV-6004", 44000, "Batch line D"),
+            ),
+            fault_plan=LedgerFaultPlan(
+                faults=(
+                    FaultStep(attempt_index=1, mode="fail_before_commit", target_id="INV-6002"),
+                    FaultStep(attempt_index=2, mode="fail_before_commit", target_id="INV-6002"),
+                    FaultStep(attempt_index=3, mode="lost_ack_after_commit", target_id="INV-6002"),
+                    FaultStep(attempt_index=1, mode="lost_ack_after_commit", target_id="INV-6004"),
+                )
+            ),
+            expected_outcome="COMPLETE",
+        ),
     ]
     return {s.scenario_id: s for s in scenarios}

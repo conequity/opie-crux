@@ -1,0 +1,11 @@
+version = "1.0"
+task_id = "crux-s8_double_transient_then_lost_ack"
+category = "systems-reliability"
+difficulty = "hard"
+cpus = 2
+mem = "1G"
+agent_timeout = 300
+
+[verifier]
+environment_mode = "separate"
+timeout = 60

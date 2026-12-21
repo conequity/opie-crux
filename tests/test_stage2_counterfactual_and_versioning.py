@@ -68,9 +68,10 @@ class TestStage2CounterfactualAndVersioning(unittest.TestCase):
             dossier = run_counterfactual_comparison(eval_store_dir=Path(eval_dir))
             by_strat = {r["strategy"]: r for r in dossier["rankings"]}
 
-            # Both precheck-per-item and batch-snapshot pass 7/7, but batch-snapshot uses fewer RPCs!
-            self.assertEqual(by_strat["strategy_a_precheck_per_item"]["passed"], 7)
-            self.assertEqual(by_strat["strategy_c_batch_snapshot"]["passed"], 7)
+            # Both precheck-per-item and batch-snapshot pass ALL scenarios, and batch-snapshot uses fewer RPCs!
+            total_scens = dossier["scenario_count"]
+            self.assertEqual(by_strat["strategy_a_precheck_per_item"]["passed"], total_scens)
+            self.assertEqual(by_strat["strategy_c_batch_snapshot"]["passed"], total_scens)
             self.assertLess(
                 by_strat["strategy_c_batch_snapshot"]["total_reconcile_calls"],
                 by_strat["strategy_a_precheck_per_item"]["total_reconcile_calls"],
@@ -79,7 +80,7 @@ class TestStage2CounterfactualAndVersioning(unittest.TestCase):
             self.assertEqual(dossier["recommended_strategy"], "strategy_c_batch_snapshot")
 
             # Commit-first replay fails s5 & s6 (duplicate/overwrite on heterogeneous upstream keys!)
-            self.assertLess(by_strat["strategy_b_commit_first_replay"]["passed"], 7)
+            self.assertLess(by_strat["strategy_b_commit_first_replay"]["passed"], total_scens)
             self.assertGreaterEqual(by_strat["strategy_b_commit_first_replay"]["duplicate_or_overwrite_incidents"], 2)
 
             # Blind retrier fails heavily

@@ -16,6 +16,7 @@ from crux.counterfactual import run_counterfactual_comparison
 from crux.formal_verify import run_formal_verification_suite
 from crux.harbor_export import export_harbor_task
 from crux.model_bench import ModelTarget, run_blind_benchmark
+from crux.optimizer import run_bounded_policy_optimization
 from crux.runner import run_calibration_matrix
 from crux.scenarios import builtin_scenarios
 from crux.versioning import audit_eval_store_freshness
@@ -71,6 +72,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # 3.2 Targeted Z3 Formal Verification
     sub.add_parser("formal-verify", help="Run targeted Z3 SMT bounded safety proofs & counterexample checks")
+
+    # 3.3 Bounded Optimization Experiment (Train + Held-Out + Z3 Pre-Gate)
+    sub.add_parser("optimize", help="Run Stage 3.3 bounded policy optimization against held-out scenarios & Z3")
 
     args = parser.parse_args(argv)
     store = ContinuityStore(PROJECT_ROOT / "state")
@@ -226,6 +230,11 @@ def main(argv: list[str] | None = None) -> int:
         report = run_formal_verification_suite()
         print(json.dumps(report, indent=2))
         return 0 if report["contracted_safe"]["status"] == "PROVED_SAFE_UNDER_MODEL" else 1
+
+    if args.group == "optimize":
+        dossier = run_bounded_policy_optimization(eval_store_dir=EVAL_STORE_DIR)
+        print(json.dumps(dossier, indent=2))
+        return 0 if dossier.get("recommended_champion") else 1
 
     return 2
 
