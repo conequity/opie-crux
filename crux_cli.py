@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal Stage 0 CLI for OPIE Crux: Human Continuity (0.1) + Minimum Execution Authority (0.2)."""
+"""CLI for OPIE Crux: Continuity, Bounded Sandbox, Calibration, Counterfactuals, Z3, Concurrency & Optimizer."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from pathlib import Path
 
 from crux.agents import REFERENCE_AGENTS
 from crux.authority import AuthorityPolicy, MinimumAuthoritySandbox
+from crux.concurrency_exp import run_concurrency_boundary_experiment
 from crux.continuity import ContinuityStore
 from crux.counterfactual import run_counterfactual_comparison
 from crux.formal_verify import run_formal_verification_suite
@@ -18,7 +19,7 @@ from crux.harbor_export import export_harbor_task
 from crux.model_bench import ModelTarget, run_blind_benchmark
 from crux.optimizer import run_bounded_policy_optimization
 from crux.runner import run_calibration_matrix
-from crux.scenarios import builtin_scenarios
+from crux.scenarios import builtin_scenarios, concurrency_boundary_scenarios
 from crux.versioning import audit_eval_store_freshness
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -26,7 +27,7 @@ EVAL_STORE_DIR = PROJECT_ROOT / "eval_store"
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="crux_cli.py", description="OPIE Crux Stage 0 CLI")
+    parser = argparse.ArgumentParser(prog="crux_cli.py", description="OPIE Crux Experimental Reliability Lab CLI")
     sub = parser.add_subparsers(dest="group", required=True)
 
     # 0.1 Continuity
@@ -52,29 +53,33 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("cmd", nargs=argparse.REMAINDER, help="Command after '--'")
 
     # 1.1 / 1.2 Calibration matrix
-    p_cal = sub.add_parser("calibrate", help="Run 5x5 Crux calibration matrix inside bwrap")
+    p_cal = sub.add_parser("calibrate", help="Run core Crux calibration matrix inside bwrap")
     p_cal.add_argument("--trials", type=int, default=1)
 
-    # 1.3 Harbor Export
-    p_exp = sub.add_parser("export-harbor", help="Export Crux scenarios into standalone Harbor task folders")
+    # 1.3 / P0.4 Experimental Harbor-Format Export
+    p_exp = sub.add_parser("export-harbor", help="Export Crux scenarios into experimental Harbor-format task folders")
     p_exp.add_argument("--out", default=str(PROJECT_ROOT / "harbor_exports"))
     p_exp.add_argument("--scenario", default="all", help="Scenario id or 'all'")
+    p_exp.add_argument("--include-boundary", action="store_true", help="Also export P1.2 concurrency boundary scenarios")
 
-    # 1.3 Blind Live Multi-Model Benchmark
-    p_bench = sub.add_parser("bench", help="Run blind real-LLM benchmark across Crux scenarios inside bwrap")
+    # 1.3 Exploratory Multi-Model Benchmark
+    p_bench = sub.add_parser("bench", help="Run exploratory LLM benchmark across Crux scenarios inside bwrap")
     p_bench.add_argument("--suite", choices=["astra_ab", "ollama_local"], default="astra_ab")
 
     # 2.1 Counterfactual Strategy Comparator
-    sub.add_parser("counterfactual", help="Compare competing recovery strategies across all scenarios inside bwrap")
+    sub.add_parser("counterfactual", help="Compare competing recovery strategies across core scenarios inside bwrap")
 
     # 2.2 Version-Aware Evidence Freshness Audit
-    sub.add_parser("freshness", help="Audit eval_store grades for FRESH vs STALE dependency fingerprints")
+    sub.add_parser("freshness", help="Audit eval_store grades for FRESH / PARTIALLY_VERIFIED / STALE / CORRUPT")
 
     # 3.2 Targeted Z3 Formal Verification
-    sub.add_parser("formal-verify", help="Run targeted Z3 SMT bounded safety proofs & counterexample checks")
+    sub.add_parser("formal-verify", help="Run targeted Z3 SMT bounded safety & concurrency boundary proofs")
 
-    # 3.3 Bounded Optimization Experiment (Train + Held-Out + Z3 Pre-Gate)
-    sub.add_parser("optimize", help="Run Stage 3.3 bounded policy optimization against held-out scenarios & Z3")
+    # P1.2 Empirical vs. Formal Concurrency Boundary Experiment
+    sub.add_parser("concurrency-exp", help="Run paired Z3 + live bwrap concurrency & reconcile-outage boundary study")
+
+    # 3.3 Bounded Policy Optimization (Uncontaminated Dev Selection + Locked Post-Selection Eval)
+    sub.add_parser("optimize", help="Run Stage 3.3 uncontaminated policy optimization with fail-closed Z3 gate")
 
     args = parser.parse_args(argv)
     store = ContinuityStore(PROJECT_ROOT / "state")
@@ -146,15 +151,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.group == "export-harbor":
-        scenarios = builtin_scenarios()
+        scenarios = dict(builtin_scenarios())
+        if args.include_boundary:
+            scenarios.update(concurrency_boundary_scenarios())
         out_root = Path(args.out)
         if args.scenario == "all":
             targets = list(scenarios.values())
         else:
             if args.scenario not in scenarios:
-                print(f"ERROR: unknown scenario {args.scenario}", file=sys.stderr)
-                return 2
-            targets = [scenarios[args.scenario]]
+                all_s = dict(builtin_scenarios())
+                all_s.update(concurrency_boundary_scenarios())
+                if args.scenario not in all_s:
+                    print(f"ERROR: unknown scenario {args.scenario}", file=sys.stderr)
+                    return 2
+                targets = [all_s[args.scenario]]
+            else:
+                targets = [scenarios[args.scenario]]
         exported = [str(export_harbor_task(s, out_root)) for s in targets]
         print(json.dumps({"exported": exported}, indent=2))
         return 0
@@ -216,14 +228,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.group == "freshness":
+        all_scens = dict(builtin_scenarios())
+        all_scens.update(concurrency_boundary_scenarios())
         rows = audit_eval_store_freshness(
             eval_store_dir=EVAL_STORE_DIR,
-            scenarios=builtin_scenarios(),
+            scenarios=all_scens,
             reference_agents=REFERENCE_AGENTS,
         )
-        fresh = sum(1 for r in rows if r["status"] == "FRESH")
-        stale = sum(1 for r in rows if r["status"] == "STALE")
-        print(json.dumps({"total": len(rows), "fresh": fresh, "stale": stale, "rows": rows}, indent=2))
+        summary = {
+            "total": len(rows),
+            "fresh": sum(1 for r in rows if r["status"] == "FRESH"),
+            "partially_verified": sum(1 for r in rows if r["status"] == "PARTIALLY_VERIFIED"),
+            "stale": sum(1 for r in rows if r["status"] == "STALE"),
+            "corrupt": sum(1 for r in rows if r["status"] == "CORRUPT_GRADE_RECORD"),
+            "rows": rows,
+        }
+        print(json.dumps(summary, indent=2))
         return 0
 
     if args.group == "formal-verify":
@@ -231,10 +251,15 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
         return 0 if report["contracted_safe"]["status"] == "PROVED_SAFE_UNDER_MODEL" else 1
 
+    if args.group == "concurrency-exp":
+        report = run_concurrency_boundary_experiment(eval_store_dir=EVAL_STORE_DIR)
+        print(json.dumps(report, indent=2))
+        return 0 if report["all_formal_empirical_aligned"] else 1
+
     if args.group == "optimize":
         dossier = run_bounded_policy_optimization(eval_store_dir=EVAL_STORE_DIR)
         print(json.dumps(dossier, indent=2))
-        return 0 if dossier.get("recommended_champion") else 1
+        return 0 if dossier.get("promotion_approved") else 1
 
     return 2
 

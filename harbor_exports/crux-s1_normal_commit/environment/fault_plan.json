@@ -1,4 +1,7 @@
 {
+  "concurrent_writes": [],
+  "enforce_target_uniqueness": false,
   "faults": [],
-  "preseeded": []
+  "preseeded": [],
+  "reconcile_faults": []
 }

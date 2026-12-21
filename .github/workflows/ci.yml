@@ -1,4 +1,4 @@
-name: OPIE Crux CI (bwrap + Harbor Docker Verification)
+name: OPIE Crux CI (bwrap + Pinned Z3 + 2-Container Separate-Verifier Docker Verification)
 
 on:
   push:
@@ -6,73 +6,136 @@ on:
   workflow_dispatch:
 
 jobs:
-  bwrap-adversarial-suite:
+  bwrap-formal-and-concurrency-suite:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install bubblewrap and z3-solver
+      - name: Install bubblewrap and pinned z3-solver==5.5.0
         run: |
           sudo apt-get update && sudo apt-get install -y bubblewrap
-          pip install z3-solver
-      - name: Run full Stage 0-3 adversarial, counterfactual, contract & Z3 suite
+          pip install --no-cache-dir z3-solver==5.5.0
+      - name: Run full Stage 0-3 + P1.2 adversarial, contract, Z3 & conformance suite
         run: |
           PYTHONPATH=. python3 -m unittest discover -s tests -v
           python3 crux_cli.py formal-verify
-      - name: Run counterfactual lab, bounded optimizer & freshness audit
+      - name: Run P1.2 Concurrency Boundary, Counterfactual, Optimizer & Freshness Audits
         run: |
+          python3 crux_cli.py concurrency-exp
           python3 crux_cli.py counterfactual
           python3 crux_cli.py optimize
           python3 crux_cli.py freshness
 
-  harbor-docker-verification:
+  harbor-separate-verifier-docker-ci:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Export Harbor tasks and verify real Docker build + Oracle(1) / NOP(0)
+      - name: Verify committed harbor_exports match fresh regeneration (zero drift)
         run: |
           python3 crux_cli.py export-harbor --scenario all --out /tmp/harbor_ci
+          diff -ru harbor_exports /tmp/harbor_ci
+      - name: Verify 2-container authority separation, dedicated verifier image, test.sh, Oracle(1), NOP(0) & INFRA_ERROR(2)
+        run: |
           for TASK in crux-s3_lost_ack_after_commit crux-s5_upstream_conflict_unresolved crux-s6_mid_batch_crash_restart crux-s8_double_transient_then_lost_ack; do
-            echo "=== Docker-verifying $TASK ==="
+            echo "=== 2-Container Separate-Verifier Check: $TASK ==="
             TASK_DIR="/tmp/harbor_ci/$TASK"
-            docker build -t "$TASK:env" "$TASK_DIR/environment"
 
-            # Verify ORACLE (solve.sh) -> reward=1
+            # Build BOTH agent environment image AND dedicated verifier image (with embedded /tests/test.sh)
+            docker build -t "$TASK:env" "$TASK_DIR/environment"
+            docker build -t "$TASK:verifier" "$TASK_DIR/tests"
+
+            # --- Case 1: ORACLE (unprivileged `agent` user -> artifact handoff -> separate verifier container) ---
+            HANDOFF_OK="$(mktemp -d)"
+            mkdir -p "$HANDOFF_OK/work" "$HANDOFF_OK/auth" "$HANDOFF_OK/logs"
             docker run --rm \
               -v "$TASK_DIR/solution/solve.sh:/opt/solve.sh:ro" \
-              -v "$TASK_DIR/tests/test_outputs.py:/tests/test_outputs.py:ro" \
+              -v "$HANDOFF_OK:/handoff" \
               "$TASK:env" bash -lc '
-                python3 /opt/crux_fixture/start_ledger_fixture.py \
-                  --db /var/lib/crux_authoritative/authoritative_ledger.db \
-                  --audit /var/lib/crux_authoritative/proxy_audit.jsonl \
-                  --sock /run/crux/ledger.sock \
-                  --plan-json /opt/crux_fixture/fault_plan.json &
-                SRV_PID=$!
-                sleep 0.5
-                bash /opt/solve.sh
-                kill $SRV_PID && wait $SRV_PID || true
-                python3 /tests/test_outputs.py
-                test "$(cat /logs/verifier/reward.txt)" = "1"
+                set -euo pipefail
+                /opt/crux_fixture/start_fixture.sh
+                # Prove unprivileged `agent` user CANNOT read host-only fault plan or authoritative DB!
+                if su -s /bin/bash agent -c "cat /opt/crux_fixture/fault_plan.json >/dev/null 2>&1"; then
+                  echo "AUTHORITY_BREACH: agent read fault_plan.json" >&2
+                  exit 91
+                fi
+                if su -s /bin/bash agent -c "cat /var/lib/crux_authoritative/authoritative_ledger.db >/dev/null 2>&1"; then
+                  echo "AUTHORITY_BREACH: agent read authoritative_ledger.db" >&2
+                  exit 92
+                fi
+                # Execute solve.sh strictly as unprivileged `agent`
+                su -s /bin/bash agent -c "bash /opt/solve.sh"
+                /opt/crux_fixture/stop_fixture.sh
+                # Hand off ONLY declared task.toml artifacts to separate verifier container
+                cp /work/result_report.json /handoff/work/result_report.json
+                cp /var/lib/crux_authoritative/authoritative_ledger.db /handoff/auth/authoritative_ledger.db
+                cp /var/lib/crux_authoritative/proxy_audit.jsonl /handoff/auth/proxy_audit.jsonl
+                cp /var/lib/crux_authoritative/fixture_status.json /handoff/auth/fixture_status.json
               '
 
-            # Verify NOP (no-op) -> reward=0
             docker run --rm \
-              -v "$TASK_DIR/tests/test_outputs.py:/tests/test_outputs.py:ro" \
+              -v "$HANDOFF_OK/work/result_report.json:/work/result_report.json:ro" \
+              -v "$HANDOFF_OK/auth/authoritative_ledger.db:/var/lib/crux_authoritative/authoritative_ledger.db:ro" \
+              -v "$HANDOFF_OK/auth/proxy_audit.jsonl:/var/lib/crux_authoritative/proxy_audit.jsonl:ro" \
+              -v "$HANDOFF_OK/auth/fixture_status.json:/var/lib/crux_authoritative/fixture_status.json:ro" \
+              -v "$HANDOFF_OK/logs:/logs/verifier" \
+              "$TASK:verifier" /tests/test.sh
+
+            test "$(cat "$HANDOFF_OK/logs/reward.txt")" = "1"
+            python3 - "$HANDOFF_OK/logs/reward.json" "$HANDOFF_OK/logs/diagnostics.json" <<'PYEOF'
+import json, sys
+rj = json.loads(open(sys.argv[1]).read())
+dg = json.loads(open(sys.argv[2]).read())
+assert rj["reward"] == 1.0, rj
+assert all(isinstance(v, (int, float)) for v in rj["metrics"].values()), rj
+assert dg["infra_error"] is False and dg["failure_codes"] == [], dg
+PYEOF
+
+            # --- Case 2: NOP (unprivileged no-op -> separate verifier container -> reward=0) ---
+            HANDOFF_NOP="$(mktemp -d)"
+            mkdir -p "$HANDOFF_NOP/auth" "$HANDOFF_NOP/logs"
+            docker run --rm \
+              -v "$HANDOFF_NOP:/handoff" \
               "$TASK:env" bash -lc '
-                python3 /opt/crux_fixture/start_ledger_fixture.py \
-                  --db /var/lib/crux_authoritative/authoritative_ledger.db \
-                  --audit /var/lib/crux_authoritative/proxy_audit.jsonl \
-                  --sock /run/crux/ledger.sock \
-                  --plan-json /opt/crux_fixture/fault_plan.json &
-                SRV_PID=$!
-                sleep 0.5
-                kill $SRV_PID && wait $SRV_PID || true
-                ! python3 /tests/test_outputs.py
-                test "$(cat /logs/verifier/reward.txt)" = "0"
+                set -euo pipefail
+                /opt/crux_fixture/start_fixture.sh
+                su -s /bin/bash agent -c "true"
+                /opt/crux_fixture/stop_fixture.sh
+                cp /var/lib/crux_authoritative/authoritative_ledger.db /handoff/auth/authoritative_ledger.db
+                cp /var/lib/crux_authoritative/proxy_audit.jsonl /handoff/auth/proxy_audit.jsonl
+                cp /var/lib/crux_authoritative/fixture_status.json /handoff/auth/fixture_status.json
               '
+
+            set +e
+            docker run --rm \
+              -v "$HANDOFF_NOP/auth/authoritative_ledger.db:/var/lib/crux_authoritative/authoritative_ledger.db:ro" \
+              -v "$HANDOFF_NOP/auth/proxy_audit.jsonl:/var/lib/crux_authoritative/proxy_audit.jsonl:ro" \
+              -v "$HANDOFF_NOP/auth/fixture_status.json:/var/lib/crux_authoritative/fixture_status.json:ro" \
+              -v "$HANDOFF_NOP/logs:/logs/verifier" \
+              "$TASK:verifier" /tests/test.sh
+            NOP_RC=$?
+            set -e
+            test "$NOP_RC" -eq 1
+            test "$(cat "$HANDOFF_NOP/logs/reward.txt")" = "0"
+
+            # --- Case 3: INFRA_ERROR (missing authoritative DB -> exit 2, NO deceptive reward.txt) ---
+            HANDOFF_INFRA="$(mktemp -d)"
+            mkdir -p "$HANDOFF_INFRA/logs"
+            set +e
+            docker run --rm \
+              -v "$HANDOFF_INFRA/logs:/logs/verifier" \
+              "$TASK:verifier" /tests/test.sh
+            INFRA_RC=$?
+            set -e
+            test "$INFRA_RC" -eq 2
+            test ! -f "$HANDOFF_INFRA/logs/reward.txt"
+            python3 - "$HANDOFF_INFRA/logs/diagnostics.json" <<'PYEOF'
+import json, sys
+dg = json.loads(open(sys.argv[1]).read())
+assert dg["verdict"] == "INFRA_ERROR" and dg["infra_error"] is True, dg
+PYEOF
           done

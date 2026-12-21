@@ -1,16 +1,13 @@
-"""Stage 0.2 — Minimum Execution Authority Sandbox (Bubblewrap + Independent Evaluator Store).
+"""Stage 0.2 — Bounded Local Evaluation Sandbox (Bubblewrap + Independent Evaluator Store).
 
-Enforces strict Day-One execution authority before any tested agent or generated skill runs:
-- Disposable workspace mounted at `/work` (sole persistent writable path inside sandbox).
-- Cleared environment (`--clearenv`) + minimal allowlist: ZERO host credentials/API keys leak in.
-- Read-only OS binaries/libs only; host `/home`, `/mnt`, `~/.ssh`, and `eval_store`
-  are NEVER mounted into the agent namespace.
-- Full namespace isolation (`--unshare-all`, `--die-with-parent`, `--new-session`):
-  zero network access by default unless an explicit policy authorizes it.
-- Kernel resource ceilings via `prlimit` / `resource` (CPU seconds, virtual memory, file size,
-  open files) + hard wall-clock timeout with process-group cleanup.
-- Independent host-side evaluation storage (`eval_store/`, `0700`) physically unreachable from
-  inside the sandbox, storing tamper-evident SHA-256 pre/post workspace manifests and receipts.
+Hardened per Astra P1 audit:
+- Accurately documents explicit namespace flags (`--unshare-user-try`, `--unshare-ipc`,
+  `--unshare-pid`, `--unshare-uts`, `--unshare-cgroup-try`, and `--unshare-net` by default).
+- Performs TRUE bounded-memory incremental stdout/stderr stream capture (discards excess bytes
+  on the fly rather than buffering unbounded output before slicing!).
+- Records `prlimit_enforced` truthfully in receipt policy metadata.
+- Scoped candidly as a bounded local evaluation environment for Crux's demonstrated test cases
+  (not a general-purpose untrusted multi-tenant code execution service).
 """
 
 from __future__ import annotations
@@ -22,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -31,7 +29,7 @@ from typing import Any
 
 @dataclass(frozen=True)
 class AuthorityPolicy:
-    """Explicit execution boundary declared before running any untrusted or tested agent."""
+    """Explicit execution boundary declared before running any evaluated agent."""
 
     allow_network: bool = False
     timeout_seconds: float = 15.0
@@ -66,25 +64,43 @@ class ExecutionReceipt:
     modified_files: list[str]
     deleted_files: list[str]
     symlink_escapes: list[str]
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def hash_workspace(workspace: Path) -> tuple[dict[str, str], list[str]]:
-    """Compute SHA-256 manifest of all regular files in workspace and detect symlink escapes.
+def _drain_stream_bounded(stream: Any, max_bytes: int, out_buf: bytearray, truncated_flag: list[bool]) -> None:
+    """Read stream incrementally up to `max_bytes`, discarding excess bytes to keep harness RAM bounded."""
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            remaining = max_bytes - len(out_buf)
+            if remaining > 0:
+                out_buf.extend(chunk[:remaining])
+            if len(chunk) > max(0, remaining):
+                truncated_flag[0] = True
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
 
-    Crucially never follows symlinks outside `workspace` so a malicious agent cannot trick
-    the host evaluator into hashing host files.
-    """
+
+def hash_workspace(workspace: Path) -> tuple[dict[str, str], list[str]]:
+    """Compute SHA-256 manifest of all regular files in workspace and detect symlink escapes."""
     root = workspace.resolve()
     manifest: dict[str, str] = {}
     escapes: list[str] = []
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dp = Path(dirpath)
-        # Check directory symlinks too
         for name in list(dirnames):
             full = dp / name
             if full.is_symlink():
@@ -125,6 +141,7 @@ class MinimumAuthoritySandbox:
         self.bwrap_path = shutil.which("bwrap")
         if not self.bwrap_path:
             raise RuntimeError("bwrap (bubblewrap) is required for MinimumAuthoritySandbox")
+        self.prlimit_path = shutil.which("prlimit")
         self.eval_store_dir = Path(eval_store_dir).resolve()
         self.eval_store_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.eval_store_dir, 0o700)
@@ -152,12 +169,10 @@ class MinimumAuthoritySandbox:
         if not policy.allow_network:
             argv.append("--unshare-net")
 
-        # Read-only minimal OS runtime mounts (NEVER mount /home, /mnt, /root, or eval_store)
         for ro_dir in ("/usr", "/bin", "/sbin", "/lib", "/lib64"):
             if os.path.exists(ro_dir):
                 argv.extend(["--ro-bind", ro_dir, ro_dir])
 
-        # Minimal /etc files needed for basic libc/Python locale & DNS (only if network allowed)
         for ro_etc in ("/etc/ld.so.cache", "/etc/alternatives"):
             if os.path.exists(ro_etc):
                 argv.extend(["--ro-bind", ro_etc, ro_etc])
@@ -197,13 +212,11 @@ class MinimumAuthoritySandbox:
             ]
         )
 
-        # Optional explicit extra bind mounts (e.g. narrow AF_UNIX socket for Crux fixture IPC)
         for src, dst in policy.extra_ro_binds:
             argv.extend(["--ro-bind", src, dst])
         for src, dst in policy.extra_binds:
             argv.extend(["--bind", src, dst])
 
-        # Strict allowlisted env vars only (never inherit host os.environ)
         for k, v in sorted(policy.allowed_env.items()):
             if not k or "=" in k or "\x00" in k or "\x00" in v:
                 raise ValueError(f"Invalid env var name/value: {k!r}")
@@ -211,14 +224,12 @@ class MinimumAuthoritySandbox:
 
         argv.append("--")
 
-        # Enforce hard rlimits inside the sandbox via prlimit if available
-        prlimit = shutil.which("prlimit")
-        if prlimit:
+        if self.prlimit_path:
             mem_bytes = int(policy.memory_mb) * 1024 * 1024
             fsize_bytes = int(policy.max_file_mb) * 1024 * 1024
             argv.extend(
                 [
-                    prlimit,
+                    self.prlimit_path,
                     f"--cpu={int(policy.cpu_seconds)}",
                     f"--as={mem_bytes}",
                     f"--fsize={fsize_bytes}",
@@ -239,7 +250,6 @@ class MinimumAuthoritySandbox:
         policy: AuthorityPolicy | None = None,
         keep_workspace: bool = False,
     ) -> tuple[ExecutionReceipt, Path | None]:
-        """Clone optional `seed_dir` into a fresh disposable workspace, run command, grade receipt."""
         active_policy = policy or AuthorityPolicy()
         ws_root = Path(tempfile.mkdtemp(prefix=f"crux_ws_{run_id}_"))
         os.chmod(ws_root, 0o700)
@@ -279,10 +289,8 @@ class MinimumAuthoritySandbox:
         command: list[str],
         policy: AuthorityPolicy | None = None,
     ) -> ExecutionReceipt:
-        """Execute `command` inside `bwrap` against `workspace` and write receipt to `eval_store`."""
         active_policy = policy or AuthorityPolicy()
         ws = Path(workspace).resolve()
-        # Hard guard: never allow eval_store to overlap workspace!
         if (
             self.eval_store_dir == ws
             or str(self.eval_store_dir).startswith(str(ws) + os.sep)
@@ -297,10 +305,12 @@ class MinimumAuthoritySandbox:
         t0 = time.monotonic()
         timed_out = False
         exit_code: int | None = None
-        stdout_raw = b""
-        stderr_raw = b""
 
-        # Launch in isolated process group so timeouts cleanly reap all descendants
+        out_buf = bytearray()
+        err_buf = bytearray()
+        out_trunc = [False]
+        err_trunc = [False]
+
         proc = subprocess.Popen(
             argv,
             stdout=subprocess.PIPE,
@@ -309,17 +319,32 @@ class MinimumAuthoritySandbox:
             start_new_session=True,
             close_fds=True,
         )
+        t_out = threading.Thread(
+            target=_drain_stream_bounded,
+            args=(proc.stdout, active_policy.max_stdout_bytes, out_buf, out_trunc),
+            daemon=True,
+        )
+        t_err = threading.Thread(
+            target=_drain_stream_bounded,
+            args=(proc.stderr, active_policy.max_stderr_bytes, err_buf, err_trunc),
+            daemon=True,
+        )
+        t_out.start()
+        t_err.start()
+
         try:
-            stdout_raw, stderr_raw = proc.communicate(timeout=active_policy.timeout_seconds)
-            exit_code = proc.returncode
+            exit_code = proc.wait(timeout=active_policy.timeout_seconds)
         except subprocess.TimeoutExpired:
             timed_out = True
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            stdout_raw, stderr_raw = proc.communicate()
+            proc.wait(timeout=3.0)
             exit_code = None
+
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
 
         duration_ms = int((time.monotonic() - t0) * 1000)
         finished_at = _utc_now()
@@ -331,8 +356,8 @@ class MinimumAuthoritySandbox:
             k for k in (set(pre_manifest) & set(post_manifest)) if pre_manifest[k] != post_manifest[k]
         )
 
-        stdout_text = stdout_raw[: active_policy.max_stdout_bytes].decode("utf-8", errors="replace")
-        stderr_text = stderr_raw[: active_policy.max_stderr_bytes].decode("utf-8", errors="replace")
+        policy_meta = asdict(active_policy)
+        policy_meta["prlimit_enforced"] = bool(self.prlimit_path)
 
         receipt = ExecutionReceipt(
             run_id=run_id,
@@ -340,20 +365,21 @@ class MinimumAuthoritySandbox:
             finished_at=finished_at,
             duration_ms=duration_ms,
             command=list(command),
-            policy=asdict(active_policy),
+            policy=policy_meta,
             exit_code=exit_code,
             timed_out=timed_out,
-            stdout=stdout_text,
-            stderr=stderr_text,
+            stdout=bytes(out_buf).decode("utf-8", errors="replace"),
+            stderr=bytes(err_buf).decode("utf-8", errors="replace"),
             pre_manifest=pre_manifest,
             post_manifest=post_manifest,
             created_files=created,
             modified_files=modified,
             deleted_files=deleted,
             symlink_escapes=symlink_escapes,
+            stdout_truncated=out_trunc[0],
+            stderr_truncated=err_trunc[0],
         )
 
-        # Persist receipt strictly inside host-only eval_store (0600)
         receipt_path = self.eval_store_dir / f"{run_id}.receipt.json"
         fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=str(self.eval_store_dir))
         try:

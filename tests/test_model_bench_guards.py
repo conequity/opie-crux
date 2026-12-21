@@ -1,4 +1,4 @@
-"""Unit tests for Model Bench guards (War Thunder VRAM safety + zero-leak prompt + code extraction)."""
+"""Unit tests for Model Bench guards (Fail-Closed GPU/War Thunder safety + prompt + extraction)."""
 
 from __future__ import annotations
 
@@ -28,6 +28,22 @@ class TestModelBenchGuards(unittest.TestCase):
             safe, reason = check_gpu_safe_for_ollama()
             self.assertFalse(safe)
             self.assertIn("War Thunder", reason)
+
+    def test_gpu_guard_fails_closed_when_pgrep_errors(self) -> None:
+        """Astra P1 fix: pgrep errors MUST fail closed instead of silently proceeding."""
+        with patch("crux.model_bench.subprocess.run", side_effect=OSError("pgrep missing")):
+            safe, reason = check_gpu_safe_for_ollama()
+            self.assertFalse(safe)
+            self.assertIn("BLOCKED", reason)
+
+        class BadRcProc:
+            returncode = 2
+            stdout = ""
+
+        with patch("crux.model_bench.subprocess.run", return_value=BadRcProc()):
+            safe, reason = check_gpu_safe_for_ollama()
+            self.assertFalse(safe)
+            self.assertIn("failed closed", reason)
 
 
 if __name__ == "__main__":

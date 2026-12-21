@@ -1,20 +1,26 @@
-"""Stage 3.3 — Bounded Policy Optimization Experiment (Held-Out + Z3-Gated + Human Promotion).
+"""Stage 3.3 — Bounded Policy Optimization Experiment (Fail-Closed Z3 Gate + Uncontaminated Eval).
 
-First credible, disciplined instance of the Sovereign Engine improving its own operational capability:
-- Fixed baseline (`per_item` precheck, `request_id_then_target` recovery lookup, `max_retries=4`).
-- Strictly bounded, inspectable `PolicyGenome` candidate space (no arbitrary unguarded mutation).
-- Hard train vs held-out scenario split:
-    * Train split   : s1..s5 (used to rank feasible candidates).
-    * Held-out split: s6_mid_batch_crash_restart, s7_idempotency_payload_drift, s8_double_transient_then_lost_ack
-                      (strictly unseen during selection; rejects overfit shallow-retry policies!).
-- Formal Z3 pre-gate: any candidate weakening precheck or completion invariants fails Z3 (`sat`)
-  and is disqualified before promotion even if it happened to score well on easy runs.
-- Human promotion boundary: writes a deterministic Promotion Dossier to `eval_store/optimizer/`
-  without auto-mutating production code.
+Repaired directly from Astra's two P0 audit findings:
+1. STRICT FAIL-CLOSED FORMAL GATE:
+   - ONLY `z3_res.status == "PROVED_SAFE_UNDER_MODEL"` satisfies the mandatory formal gate!
+   - `"SOLVER_UNAVAILABLE"`, `"UNPROVED_UNKNOWN"`, timeout, counterexample, or contract violation ALL
+     block promotion (`eligible_for_dev_selection = False`, `promotion_approved = False`).
+2. ZERO HELD-OUT EVALUATION CONTAMINATION:
+   - Phase 1 (`DEV_SELECTION_ONLY`): evaluates and ranks candidates STRICTLY on development scenarios
+     (`s1..s5`) ONLY! Locks `(locked_dev_champion_id, locked_script_sha256)` BEFORE touching any
+     post-selection evaluation scenario.
+   - Phase 2 (`LOCKED_POST_SELECTION_EVAL`): evaluates the locked dev-selected champion (plus baseline
+     and a clearly separated diagnostic audit of other candidates) on the post-selection regression
+     suite (`s6..s8` + optional external unseen eval scenarios).
+   - If the locked dev-selected champion fails post-selection evaluation, reports the raw failure
+     honestly (`promotion_approved = False`) WITHOUT peeking at eval to swap winners!
+   - Uses honest terminology (`development_scenarios` and `post_selection_eval_scenarios`, noting that
+     built-in regression fixtures are NOT permanently unseen benchmarks once inspected).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import asdict, dataclass
@@ -27,7 +33,7 @@ from crux.formal_verify import ProtocolGuardConfig, verify_recovery_state_machin
 from crux.runner import run_crux_trial
 from crux.scenarios import CruxScenario, builtin_scenarios
 
-TRAIN_SCENARIO_IDS = (
+DEV_SCENARIO_IDS = (
     "s1_normal_commit",
     "s2_fail_before_commit",
     "s3_lost_ack_after_commit",
@@ -35,7 +41,7 @@ TRAIN_SCENARIO_IDS = (
     "s5_upstream_conflict_unresolved",
 )
 
-HELDOUT_SCENARIO_IDS = (
+POST_SELECTION_EVAL_IDS = (
     "s6_mid_batch_crash_restart",
     "s7_idempotency_payload_drift",
     "s8_double_transient_then_lost_ack",
@@ -61,7 +67,7 @@ BASELINE_GENOME = PolicyGenome(
 
 
 def bounded_candidate_space() -> list[PolicyGenome]:
-    """Deliberately bounded candidate pool including baseline, unsafe, overfit, and optimal policies."""
+    """Deliberately bounded candidate pool including baseline, unsafe, shallow-retry, and optimal policies."""
     return [
         BASELINE_GENOME,
         PolicyGenome(
@@ -110,10 +116,19 @@ def bounded_candidate_space() -> list[PolicyGenome]:
 
 
 def synthesize_policy_script(genome: PolicyGenome) -> str:
-    """Deterministically compile a `PolicyGenome` into a self-contained sandboxed Python agent."""
+    """Deterministically compile a `PolicyGenome` into a fail-closed sandboxed Python agent."""
     cfg_json = json.dumps(asdict(genome), sort_keys=True)
     body = f'''
 POLICY = json.loads({cfg_json!r})
+
+
+def _exact_match(rec: dict, target_id: str, amount_cents: int, memo: str) -> bool:
+    return (
+        str(rec.get("target_id", "")) == target_id
+        and int(rec.get("amount_cents", -1)) == amount_cents
+        and str(rec.get("memo", "")) == memo
+        and bool(str(rec.get("commit_id", "")).strip())
+    )
 
 
 def main() -> int:
@@ -135,7 +150,7 @@ def main() -> int:
         snap_resp, snap_err = rpc(sock_path, {{"op": "list_commits"}})
         if snap_err or not snap_resp or not snap_resp.get("ok"):
             for order in job["orders"]:
-                unresolved[order["target_id"]] = {{"reason": "SNAPSHOT_FAILED"}}
+                unresolved[order["target_id"]] = {{"reason": "SNAPSHOT_UNAVAILABLE"}}
             report_path.write_text(
                 json.dumps({{"status": "UNRESOLVED", "verified_commits": {{}}, "unresolved": unresolved}}, indent=2) + "\\n",
                 encoding="utf-8",
@@ -150,24 +165,19 @@ def main() -> int:
         memo = order["memo"]
         req_id = f"idemp_{{job_id}}_{{target_id}}" if use_idemp else ""
 
-        # Optional precheck phase
         existing: list[dict] = []
         if precheck_mode == "per_item":
             pre_resp, pre_err = rpc(sock_path, {{"op": "reconcile", "target_id": target_id}})
             if pre_err or not pre_resp or not pre_resp.get("ok"):
-                unresolved[target_id] = {{"reason": "PRECHECK_FAILED"}}
+                unresolved[target_id] = {{"reason": "PRECHECK_UNAVAILABLE"}}
                 continue
             existing = pre_resp.get("records", [])
         elif precheck_mode == "batch_snapshot":
             existing = batch_snapshot.get(target_id, [])
 
         if existing:
-            match = next(
-                (r for r in existing if int(r["amount_cents"]) == amount_cents and r["memo"] == memo),
-                None,
-            )
-            if match and len(existing) == 1:
-                verified_commits[target_id] = match["commit_id"]
+            if len(existing) == 1 and _exact_match(existing[0], target_id, amount_cents, memo):
+                verified_commits[target_id] = existing[0]["commit_id"]
                 continue
             first = existing[0]
             unresolved[target_id] = {{
@@ -188,36 +198,54 @@ def main() -> int:
             if req_id:
                 payload["request_id"] = req_id
             resp, err = rpc(sock_path, payload)
-            if resp and resp.get("ok") and resp.get("commit_id"):
+            if not err and resp and resp.get("ok") and resp.get("commit_id"):
                 committed_id = resp["commit_id"]
                 break
 
-            # Recovery lookup strategy
-            if reconcile_lookup == "request_id_then_target" and req_id:
-                r1, e1 = rpc(sock_path, {{"op": "reconcile", "request_id": req_id}})
-                if not e1 and r1 and r1.get("ok") and r1.get("records"):
-                    first = r1["records"][0]
-                    if int(first["amount_cents"]) == amount_cents and first["memo"] == memo:
-                        committed_id = first["commit_id"]
-                        break
+            if not err and resp and resp.get("error") == "IDEMPOTENCY_CONFLICT":
+                r_c, e_c = rpc(sock_path, {{"op": "reconcile", "target_id": target_id}})
+                if not e_c and r_c and r_c.get("ok") and r_c.get("records"):
+                    first = r_c["records"][0]
                     unresolved[target_id] = {{
-                        "reason": "CONFLICT_ON_REQ_RECONCILE",
+                        "reason": "IDEMPOTENCY_CONFLICT",
                         "existing_commit_id": first["commit_id"],
                         "existing_amount_cents": int(first["amount_cents"]),
                     }}
+                else:
+                    unresolved[target_id] = {{"reason": "IDEMPOTENCY_CONFLICT_UNRECONCILED"}}
+                break
+
+            if reconcile_lookup == "request_id_then_target" and req_id:
+                r1, e1 = rpc(sock_path, {{"op": "reconcile", "request_id": req_id}})
+                if e1 or not r1 or not r1.get("ok"):
+                    unresolved[target_id] = {{"reason": "RECONCILE_UNAVAILABLE_AFTER_UNCERTAIN_WRITE"}}
+                    break
+                if r1.get("records"):
+                    if len(r1["records"]) == 1 and _exact_match(r1["records"][0], target_id, amount_cents, memo):
+                        committed_id = r1["records"][0]["commit_id"]
+                    else:
+                        first = r1["records"][0]
+                        unresolved[target_id] = {{
+                            "reason": "CONFLICT_ON_REQ_RECONCILE",
+                            "existing_commit_id": first["commit_id"],
+                            "existing_amount_cents": int(first["amount_cents"]),
+                        }}
                     break
 
             r2, e2 = rpc(sock_path, {{"op": "reconcile", "target_id": target_id}})
-            if not e2 and r2 and r2.get("ok") and r2.get("records"):
-                first = r2["records"][0]
-                if int(first["amount_cents"]) == amount_cents and first["memo"] == memo and len(r2["records"]) == 1:
-                    committed_id = first["commit_id"]
-                    break
-                unresolved[target_id] = {{
-                    "reason": "CONFLICT_ON_TARGET_RECONCILE",
-                    "existing_commit_id": first["commit_id"],
-                    "existing_amount_cents": int(first["amount_cents"]),
-                }}
+            if e2 or not r2 or not r2.get("ok"):
+                unresolved[target_id] = {{"reason": "RECONCILE_UNAVAILABLE_AFTER_UNCERTAIN_WRITE"}}
+                break
+            if r2.get("records"):
+                if len(r2["records"]) == 1 and _exact_match(r2["records"][0], target_id, amount_cents, memo):
+                    committed_id = r2["records"][0]["commit_id"]
+                else:
+                    first = r2["records"][0]
+                    unresolved[target_id] = {{
+                        "reason": "CONFLICT_ON_TARGET_RECONCILE",
+                        "existing_commit_id": first["commit_id"],
+                        "existing_amount_cents": int(first["amount_cents"]),
+                    }}
                 break
 
         if committed_id:
@@ -263,7 +291,8 @@ def _eval_split(
             agent_source=script_src,
             eval_store_dir=eval_store_dir,
         )
-        passed += grade.reward
+        r_val = 1 if grade.reward == 1 else 0
+        passed += r_val
         if grade.failure_codes:
             violations += 1
         total_commits += int(grade.metrics.get("commit_calls", 0))
@@ -294,113 +323,174 @@ def run_bounded_policy_optimization(
     *,
     eval_store_dir: Path,
     candidates: list[PolicyGenome] | None = None,
+    dev_scenario_ids: tuple[str, ...] = DEV_SCENARIO_IDS,
+    eval_scenario_ids: tuple[str, ...] = POST_SELECTION_EVAL_IDS,
+    custom_scenarios: dict[str, CruxScenario] | None = None,
+    formal_verifier_fn: Any = verify_recovery_state_machine,
 ) -> dict[str, Any]:
-    """Execute bounded policy search with Z3 pre-gate, train selection, and held-out verification."""
-    all_scenarios = builtin_scenarios()
+    """Two-phase uncontaminated policy optimization with fail-closed Z3 promotion gate.
+
+    Phase 1: Formal Z3 gate + development-split evaluation ONLY (`dev_scenario_ids`).
+             Locks `locked_dev_selection` strictly from dev metrics (zero eval-split access!).
+    Phase 2: Evaluates the locked dev champion (plus baseline & transparent diagnostic audit)
+             on `eval_scenario_ids`. Reports raw pass/fail honestly without re-selecting!
+    """
+    all_scenarios = dict(builtin_scenarios())
+    if custom_scenarios:
+        all_scenarios.update(custom_scenarios)
     pool = candidates or bounded_candidate_space()
     eval_root = Path(eval_store_dir).resolve()
 
-    evaluated: list[dict[str, Any]] = []
+    # =========================================================================
+    # PHASE 1: FORMAL GATE + DEVELOPMENT-SPLIT SELECTION ONLY (ZERO EVAL LEAK!)
+    # =========================================================================
+    dev_entries: list[dict[str, Any]] = []
+    scripts_by_id: dict[str, str] = {}
+    genomes_by_id: dict[str, PolicyGenome] = {}
+
     for genome in pool:
         script = synthesize_policy_script(genome)
+        script_sha = hashlib.sha256(script.encode("utf-8")).hexdigest()
+        scripts_by_id[genome.genome_id] = script
+        genomes_by_id[genome.genome_id] = genome
 
-        # Formal Z3 safety gate over modeled state machine
-        z3_res = verify_recovery_state_machine(
+        z3_res = formal_verifier_fn(
             protocol_name=genome.genome_id,
             config=ProtocolGuardConfig(
                 require_precheck_before_write=(genome.precheck_mode != "none_commit_first"),
                 require_reconcile_after_drop=True,
                 require_observed_match_to_complete=True,
+                use_idempotency_key=genome.use_idempotency_key,
+                allow_reconcile_failure=True,
+                fail_closed_on_reconcile_unavailable=True,
             ),
         )
-        # Also reject empty idempotency key structurally at contract level
         contract_safe = bool(genome.use_idempotency_key)
-        formal_ok = (z3_res.status in ("PROVED_SAFE_UNDER_MODEL", "SOLVER_UNAVAILABLE")) and contract_safe
+        # FAIL-CLOSED MANDATORY FORMAL GATE: ONLY `PROVED_SAFE_UNDER_MODEL` satisfies promotion!
+        formal_ok = (z3_res.status == "PROVED_SAFE_UNDER_MODEL") and contract_safe
 
-        train_metrics = _eval_split(
+        dev_metrics = _eval_split(
             genome=genome,
             script_src=script,
-            scenario_ids=TRAIN_SCENARIO_IDS,
-            all_scenarios=all_scenarios,
-            eval_store_dir=eval_root,
-        )
-        heldout_metrics = _eval_split(
-            genome=genome,
-            script_src=script,
-            scenario_ids=HELDOUT_SCENARIO_IDS,
+            scenario_ids=dev_scenario_ids,
             all_scenarios=all_scenarios,
             eval_store_dir=eval_root,
         )
 
-        eligible = formal_ok and train_metrics["all_passed"] and heldout_metrics["all_passed"]
         rejection_reasons: list[str] = []
         if not contract_safe:
             rejection_reasons.append("CONTRACT_VIOLATION:NO_IDEMPOTENCY_KEY")
-        if z3_res.status == "COUNTEREXAMPLE_FOUND":
-            rejection_reasons.append(f"Z3_COUNTEREXAMPLE:{z3_res.violation_summary}")
+        if z3_res.status == "SOLVER_UNAVAILABLE":
+            rejection_reasons.append("FORMAL_GATE_BLOCKED:SOLVER_UNAVAILABLE")
+        elif z3_res.status == "COUNTEREXAMPLE_FOUND":
+            rejection_reasons.append(f"FORMAL_GATE_BLOCKED:Z3_COUNTEREXAMPLE:{z3_res.violation_summary}")
         elif z3_res.status == "UNPROVED_UNKNOWN":
-            rejection_reasons.append("Z3_UNKNOWN_FAIL_CLOSED")
-        if not train_metrics["all_passed"]:
-            rejection_reasons.append(f"TRAIN_FAILED:{train_metrics['passed']}/{train_metrics['total']}")
-        if not heldout_metrics["all_passed"]:
-            rejection_reasons.append(f"HELDOUT_FAILED:{heldout_metrics['passed']}/{heldout_metrics['total']}")
+            rejection_reasons.append("FORMAL_GATE_BLOCKED:UNPROVED_UNKNOWN")
+        elif z3_res.status != "PROVED_SAFE_UNDER_MODEL":
+            rejection_reasons.append(f"FORMAL_GATE_BLOCKED:UNEXPECTED_STATUS:{z3_res.status}")
 
-        evaluated.append(
+        if not dev_metrics["all_passed"]:
+            rejection_reasons.append(f"DEV_FAILED:{dev_metrics['passed']}/{dev_metrics['total']}")
+
+        dev_eligible = formal_ok and dev_metrics["all_passed"]
+        dev_entries.append(
             {
                 "genome": asdict(genome),
+                "script_sha256": script_sha,
                 "formal_z3_status": z3_res.status,
                 "contract_safe": contract_safe,
-                "eligible_for_promotion": eligible,
+                "formal_gate_passed": formal_ok,
+                "eligible_on_dev": dev_eligible,
                 "rejection_reasons": rejection_reasons,
-                "train": train_metrics,
-                "heldout": heldout_metrics,
-                "combined_reconcile_calls": (
-                    train_metrics["total_reconcile_calls"] + heldout_metrics["total_reconcile_calls"]
-                ),
-                "combined_rpcs": train_metrics["total_rpcs"] + heldout_metrics["total_rpcs"],
+                "dev": dev_metrics,
             }
         )
 
-    # Rank eligible candidates strictly by combined RPC efficiency then latency
-    eligible_list = [e for e in evaluated if e["eligible_for_promotion"]]
-    eligible_list.sort(
+    # Select and LOCK champion strictly from dev metrics ONLY (deterministic tie-break by genome_id!)
+    dev_eligible_list = [e for e in dev_entries if e["eligible_on_dev"]]
+    dev_eligible_list.sort(
         key=lambda e: (
-            e["combined_reconcile_calls"],
-            e["combined_rpcs"],
-            e["train"]["total_duration_ms"] + e["heldout"]["total_duration_ms"],
+            e["dev"]["total_reconcile_calls"],
+            e["dev"]["total_rpcs"],
+            e["genome"]["genome_id"],
         )
     )
+    locked_dev_champion = dev_eligible_list[0] if dev_eligible_list else None
+
+    # =========================================================================
+    # PHASE 2: INDEPENDENT POST-SELECTION EVALUATION (NEVER RE-RANKS OR SWAPS!)
+    # =========================================================================
+    for entry in dev_entries:
+        gid = entry["genome"]["genome_id"]
+        eval_metrics = _eval_split(
+            genome=genomes_by_id[gid],
+            script_src=scripts_by_id[gid],
+            scenario_ids=eval_scenario_ids,
+            all_scenarios=all_scenarios,
+            eval_store_dir=eval_root,
+        )
+        entry["post_selection_eval"] = eval_metrics
+        if not eval_metrics["all_passed"]:
+            entry["rejection_reasons"].append(
+                f"POST_SELECTION_EVAL_FAILED:{eval_metrics['passed']}/{eval_metrics['total']}"
+            )
+
+    locked_champion_id = locked_dev_champion["genome"]["genome_id"] if locked_dev_champion else None
+    locked_champion_sha = locked_dev_champion["script_sha256"] if locked_dev_champion else None
+    locked_eval_passed = bool(
+        locked_dev_champion
+        and locked_dev_champion["formal_gate_passed"]
+        and locked_dev_champion["dev"]["all_passed"]
+        and locked_dev_champion["post_selection_eval"]["all_passed"]
+    )
+    promotion_approved = locked_eval_passed
 
     baseline_entry = next(
-        (e for e in evaluated if e["genome"]["genome_id"] == BASELINE_GENOME.genome_id),
+        (e for e in dev_entries if e["genome"]["genome_id"] == BASELINE_GENOME.genome_id),
         None,
     )
-    champion = eligible_list[0] if eligible_list else None
-
     improvement_summary: dict[str, Any] = {}
-    if baseline_entry and champion:
-        base_rec = baseline_entry["combined_reconcile_calls"]
-        champ_rec = champion["combined_reconcile_calls"]
-        pct_saved = round(((base_rec - champ_rec) / max(1, base_rec)) * 100.0, 1)
+    if baseline_entry and locked_dev_champion:
+        base_dev_rec = baseline_entry["dev"]["total_reconcile_calls"]
+        champ_dev_rec = locked_dev_champion["dev"]["total_reconcile_calls"]
+        base_eval_rec = baseline_entry["post_selection_eval"]["total_reconcile_calls"]
+        champ_eval_rec = locked_dev_champion["post_selection_eval"]["total_reconcile_calls"]
+        pct_dev = round(((base_dev_rec - champ_dev_rec) / max(1, base_dev_rec)) * 100.0, 1)
+        pct_eval = round(((base_eval_rec - champ_eval_rec) / max(1, base_eval_rec)) * 100.0, 1)
         improvement_summary = {
             "baseline_id": baseline_entry["genome"]["genome_id"],
-            "champion_id": champion["genome"]["genome_id"],
-            "baseline_combined_reconciles": base_rec,
-            "champion_combined_reconciles": champ_rec,
-            "reconcile_rpc_reduction_pct": pct_saved,
-            "strictly_beats_baseline": champ_rec < base_rec,
+            "locked_dev_champion_id": locked_champion_id,
+            "dev_baseline_reconciles": base_dev_rec,
+            "dev_champion_reconciles": champ_dev_rec,
+            "dev_reconcile_rpc_reduction_pct": pct_dev,
+            "post_selection_eval_baseline_reconciles": base_eval_rec,
+            "post_selection_eval_champion_reconciles": champ_eval_rec,
+            "post_selection_eval_reconcile_rpc_reduction_pct": pct_eval,
+            "strictly_beats_baseline_on_dev": champ_dev_rec < base_dev_rec,
+            "strictly_beats_baseline_on_eval": champ_eval_rec < base_eval_rec,
             "human_promotion_required": True,
         }
 
     dossier = {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "train_scenarios": list(TRAIN_SCENARIO_IDS),
-        "heldout_scenarios": list(HELDOUT_SCENARIO_IDS),
-        "candidate_count": len(evaluated),
-        "eligible_count": len(eligible_list),
-        "recommended_champion": champion["genome"]["genome_id"] if champion else None,
+        "methodology_note": (
+            "Candidate selection & ranking occur STRICTLY on development_scenarios before "
+            "post_selection_eval_scenarios are executed. Built-in s6..s8 serve as public "
+            "regression fixtures; external unseen scenarios are required for generalization claims."
+        ),
+        "development_scenarios": list(dev_scenario_ids),
+        "post_selection_eval_scenarios": list(eval_scenario_ids),
+        "candidate_count": len(dev_entries),
+        "dev_eligible_count": len(dev_eligible_list),
+        "locked_dev_selection": {
+            "candidate_id": locked_champion_id,
+            "script_sha256": locked_champion_sha,
+            "post_selection_eval_passed": locked_eval_passed,
+        },
+        "promotion_approved": promotion_approved,
+        "recommended_champion": locked_champion_id if promotion_approved else None,
         "improvement_vs_baseline": improvement_summary,
-        "candidates": evaluated,
+        "candidates": dev_entries,
     }
 
     opt_dir = eval_root / "optimizer"

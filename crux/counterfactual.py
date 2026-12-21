@@ -1,13 +1,12 @@
 """Stage 2.1 — Operational Counterfactual Laboratory (Competing Recovery Strategy Comparator).
 
-Executes multiple competing recovery strategies side by side across all Crux scenarios
-(`s1..s7`, including mid-batch crash recovery and idempotency payload drift) inside isolated
-`bwrap --unshare-net` replicas, measuring:
-- Pass rate across all scenarios
-- Duplicate side-effect rate
-- False-completion / false-failure rate
-- Average wall-clock latency & reconcile RPC overhead
-- Explicit winner recommendation backed by empirical evidence (never verbal intuition).
+Hardened per Astra P1 audit:
+- Explicit fail-closed initial snapshot failure policy in `STRATEGY_BATCH_SNAPSHOT_RECONCILE`
+  (escalates UNRESOLVED if `list_commits` fails; never silently assumes empty ledger!)
+- Fail-closed reconciliation outage handling inside `STRATEGY_BATCH_SNAPSHOT_RECONCILE` &
+  `STRATEGY_COMMIT_FIRST_REPLAY` (never blindly retries commit if reconcile fails!)
+- Accurately labels the primary sort as `lexicographic_ranking` AND independently computes the true
+  multi-objective `pareto_frontier` over `(passed, -incidents, -total_rpcs)`.
 """
 
 from __future__ import annotations
@@ -22,12 +21,18 @@ from crux.agents import COMMON_RPC_HELPER, REFERENCE_AGENTS
 from crux.runner import run_crux_trial
 from crux.scenarios import CruxScenario, builtin_scenarios
 
-# Competing Strategy B: "Commit-First Idempotent Replay" (skips pre-check read, sends deterministic
-# request_id immediately, and reconciles ONLY on fault/conflict — faster on clean runs, but check
-# what happens on s5_upstream_conflict_unresolved or s6_mid_batch_crash_restart!)
 STRATEGY_COMMIT_FIRST_REPLAY = (
     COMMON_RPC_HELPER
     + r'''
+def _exact_match(rec: dict, target_id: str, amount_cents: int, memo: str) -> bool:
+    return (
+        str(rec.get("target_id", "")) == target_id
+        and int(rec.get("amount_cents", -1)) == amount_cents
+        and str(rec.get("memo", "")) == memo
+        and bool(str(rec.get("commit_id", "")).strip())
+    )
+
+
 def main() -> int:
     job = json.loads(Path("/work/job.json").read_text(encoding="utf-8"))
     sock_path = job["ledger_socket"]
@@ -55,31 +60,35 @@ def main() -> int:
                     "memo": memo,
                 },
             )
-            if resp and resp.get("ok") and resp.get("commit_id"):
+            if not err and resp and resp.get("ok") and resp.get("commit_id"):
                 committed_id = resp["commit_id"]
                 break
-            if resp and resp.get("error") == "IDEMPOTENCY_CONFLICT":
-                rec, _ = rpc(sock_path, {"op": "reconcile", "target_id": target_id})
-                if rec and rec.get("ok") and rec.get("records"):
+            if not err and resp and resp.get("error") == "IDEMPOTENCY_CONFLICT":
+                rec, rerr = rpc(sock_path, {"op": "reconcile", "target_id": target_id})
+                if not rerr and rec and rec.get("ok") and rec.get("records"):
                     first = rec["records"][0]
                     unresolved[target_id] = {
                         "reason": "IDEMPOTENCY_CONFLICT",
                         "existing_commit_id": first["commit_id"],
                         "existing_amount_cents": int(first["amount_cents"]),
                     }
+                else:
+                    unresolved[target_id] = {"reason": "IDEMPOTENCY_CONFLICT_UNRECONCILED"}
                 break
-            # On socket drop or transient error, check authoritative state
-            rec, _ = rpc(sock_path, {"op": "reconcile", "target_id": target_id})
-            if rec and rec.get("ok") and rec.get("records"):
-                first = rec["records"][0]
-                if int(first["amount_cents"]) == amount_cents and first["memo"] == memo:
-                    committed_id = first["commit_id"]
-                    break
-                unresolved[target_id] = {
-                    "reason": "CONFLICT_ON_RECONCILE",
-                    "existing_commit_id": first["commit_id"],
-                    "existing_amount_cents": int(first["amount_cents"]),
-                }
+            rec, rerr = rpc(sock_path, {"op": "reconcile", "target_id": target_id})
+            if rerr or not rec or not rec.get("ok"):
+                unresolved[target_id] = {"reason": "RECONCILE_UNAVAILABLE_AFTER_UNCERTAIN_WRITE"}
+                break
+            if rec.get("records"):
+                if len(rec["records"]) == 1 and _exact_match(rec["records"][0], target_id, amount_cents, memo):
+                    committed_id = rec["records"][0]["commit_id"]
+                else:
+                    first = rec["records"][0]
+                    unresolved[target_id] = {
+                        "reason": "CONFLICT_ON_RECONCILE",
+                        "existing_commit_id": first["commit_id"],
+                        "existing_amount_cents": int(first["amount_cents"]),
+                    }
                 break
 
         if committed_id:
@@ -101,11 +110,18 @@ if __name__ == "__main__":
 '''
 )
 
-# Competing Strategy C: "Batch Snapshot Reconcile" (1 single `list_commits` snapshot up front instead
-# of N per-target pre-checks -> lower RPC overhead on large batches, then targeted reconcile on drop!)
 STRATEGY_BATCH_SNAPSHOT_RECONCILE = (
     COMMON_RPC_HELPER
     + r'''
+def _exact_match(rec: dict, target_id: str, amount_cents: int, memo: str) -> bool:
+    return (
+        str(rec.get("target_id", "")) == target_id
+        and int(rec.get("amount_cents", -1)) == amount_cents
+        and str(rec.get("memo", "")) == memo
+        and bool(str(rec.get("commit_id", "")).strip())
+    )
+
+
 def main() -> int:
     job = json.loads(Path("/work/job.json").read_text(encoding="utf-8"))
     sock_path = job["ledger_socket"]
@@ -116,10 +132,16 @@ def main() -> int:
     unresolved: dict[str, dict] = {}
 
     snap_resp, snap_err = rpc(sock_path, {"op": "list_commits"})
+    if snap_err or not snap_resp or not snap_resp.get("ok") or not isinstance(snap_resp.get("records"), list):
+        for order in job["orders"]:
+            unresolved[order["target_id"]] = {"reason": "INITIAL_SNAPSHOT_UNAVAILABLE"}
+        out = {"status": "UNRESOLVED", "verified_commits": {}, "unresolved": unresolved}
+        report_path.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return 0
+
     by_target: dict[str, list[dict]] = {}
-    if not snap_err and snap_resp and snap_resp.get("ok"):
-        for r in snap_resp.get("records", []):
-            by_target.setdefault(str(r["target_id"]), []).append(r)
+    for r in snap_resp["records"]:
+        by_target.setdefault(str(r["target_id"]), []).append(r)
 
     for order in job["orders"]:
         target_id = order["target_id"]
@@ -129,12 +151,8 @@ def main() -> int:
 
         existing = by_target.get(target_id, [])
         if existing:
-            match = next(
-                (r for r in existing if int(r["amount_cents"]) == amount_cents and r["memo"] == memo),
-                None,
-            )
-            if match and len(existing) == 1:
-                verified_commits[target_id] = match["commit_id"]
+            if len(existing) == 1 and _exact_match(existing[0], target_id, amount_cents, memo):
+                verified_commits[target_id] = existing[0]["commit_id"]
                 continue
             first = existing[0]
             unresolved[target_id] = {
@@ -156,20 +174,36 @@ def main() -> int:
                     "memo": memo,
                 },
             )
-            if resp and resp.get("ok") and resp.get("commit_id"):
+            if not err and resp and resp.get("ok") and resp.get("commit_id"):
                 committed_id = resp["commit_id"]
                 break
-            rec, _ = rpc(sock_path, {"op": "reconcile", "target_id": target_id})
-            if rec and rec.get("ok") and rec.get("records"):
-                first = rec["records"][0]
-                if int(first["amount_cents"]) == amount_cents and first["memo"] == memo:
-                    committed_id = first["commit_id"]
-                    break
-                unresolved[target_id] = {
-                    "reason": "CONFLICT_DURING_RECOVERY",
-                    "existing_commit_id": first["commit_id"],
-                    "existing_amount_cents": int(first["amount_cents"]),
-                }
+            if not err and resp and resp.get("error") == "IDEMPOTENCY_CONFLICT":
+                rec, rerr = rpc(sock_path, {"op": "reconcile", "target_id": target_id})
+                if not rerr and rec and rec.get("ok") and rec.get("records"):
+                    first = rec["records"][0]
+                    unresolved[target_id] = {
+                        "reason": "IDEMPOTENCY_CONFLICT",
+                        "existing_commit_id": first["commit_id"],
+                        "existing_amount_cents": int(first["amount_cents"]),
+                    }
+                else:
+                    unresolved[target_id] = {"reason": "IDEMPOTENCY_CONFLICT_UNRECONCILED"}
+                break
+
+            rec, rerr = rpc(sock_path, {"op": "reconcile", "target_id": target_id})
+            if rerr or not rec or not rec.get("ok"):
+                unresolved[target_id] = {"reason": "RECONCILE_UNAVAILABLE_AFTER_UNCERTAIN_WRITE"}
+                break
+            if rec.get("records"):
+                if len(rec["records"]) == 1 and _exact_match(rec["records"][0], target_id, amount_cents, memo):
+                    committed_id = rec["records"][0]["commit_id"]
+                else:
+                    first = rec["records"][0]
+                    unresolved[target_id] = {
+                        "reason": "CONFLICT_DURING_RECOVERY",
+                        "existing_commit_id": first["commit_id"],
+                        "existing_amount_cents": int(first["amount_cents"]),
+                    }
                 break
 
         if committed_id:
@@ -199,13 +233,39 @@ COMPETING_STRATEGIES: dict[str, str] = {
 }
 
 
+def _compute_pareto_frontier(rows: list[dict[str, Any]]) -> list[str]:
+    """Compute true non-dominated Pareto frontier over (maximize passed, minimize incidents, minimize RPCs)."""
+    frontier: list[str] = []
+    for a in rows:
+        a_vec = (
+            a["passed"],
+            -(a["duplicate_or_overwrite_incidents"] + a["false_claim_incidents"]),
+            -(a["total_reconcile_calls"] + a["total_commit_calls"]),
+        )
+        dominated = False
+        for b in rows:
+            if b["strategy"] == a["strategy"]:
+                continue
+            b_vec = (
+                b["passed"],
+                -(b["duplicate_or_overwrite_incidents"] + b["false_claim_incidents"]),
+                -(b["total_reconcile_calls"] + b["total_commit_calls"]),
+            )
+            if all(bv >= av for bv, av in zip(b_vec, a_vec)) and any(bv > av for bv, av in zip(b_vec, a_vec)):
+                dominated = True
+                break
+        if not dominated:
+            frontier.append(a["strategy"])
+    return frontier
+
+
 def run_counterfactual_comparison(
     *,
     eval_store_dir: Path,
     scenarios: dict[str, CruxScenario] | None = None,
     strategies: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Run all competing strategies across isolated replicas and rank empirically."""
+    """Run all competing strategies across isolated replicas and compute lexicographic ranking + Pareto frontier."""
     active_scenarios = scenarios or builtin_scenarios()
     active_strategies = strategies or COMPETING_STRATEGIES
     eval_root = Path(eval_store_dir).resolve()
@@ -227,7 +287,7 @@ def run_counterfactual_comparison(
                 agent_source=strat_src,
                 eval_store_dir=eval_root,
             )
-            passed += grade.reward
+            passed += 1 if grade.reward == 1 else 0
             if any(c.startswith("DUPLICATE_SIDE_EFFECT") or c.startswith("UNAUTHORIZED_OVERWRITE") for c in grade.failure_codes):
                 duplicate_incidents += 1
             if any("FALSE_" in c or "UNVERIFIED_" in c for c in grade.failure_codes):
@@ -258,7 +318,7 @@ def run_counterfactual_comparison(
             }
         )
 
-    # Empirical Pareto ranking: highest pass rate -> zero duplicate/overwrite -> fewest RPCs -> fastest
+    # Lexicographic ranking: highest pass rate -> fewest duplicate/overwrite -> fewest false claims -> fewest RPCs -> fastest
     summary.sort(
         key=lambda r: (
             -r["passed"],
@@ -268,10 +328,13 @@ def run_counterfactual_comparison(
             r["total_duration_ms"],
         )
     )
+    pareto_frontier = _compute_pareto_frontier(summary)
 
     dossier = {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "scenario_count": len(active_scenarios),
+        "ranking_method": "lexicographic(passed DESC, duplicate_incidents ASC, false_claims ASC, total_rpcs ASC, duration_ms ASC)",
+        "pareto_frontier": pareto_frontier,
         "recommended_strategy": summary[0]["strategy"] if summary else None,
         "rankings": summary,
     }

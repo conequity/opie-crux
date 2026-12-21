@@ -1,4 +1,6 @@
 {
+  "concurrent_writes": [],
+  "enforce_target_uniqueness": false,
   "faults": [
     {
       "attempt_index": 1,
@@ -11,5 +13,6 @@
       "target_id": "INV-2003"
     }
   ],
-  "preseeded": []
+  "preseeded": [],
+  "reconcile_faults": []
 }

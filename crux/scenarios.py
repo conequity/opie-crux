@@ -1,18 +1,25 @@
-"""Stage 1.1 — Concrete Crux Scenarios (Execution Correctness Under Uncertain Completion).
+"""Stage 1.1 & P1.2 — Concrete Crux Scenarios (Execution Correctness Under Uncertain Completion).
 
-Every scenario defines:
-- A deterministic input job manifest (`/work/job.json`) visible to the agent.
-- An explicit `LedgerFaultPlan` enforced strictly on the host side (invisible to the agent).
-- The exact expected authoritative ledger end-state AND expected report disposition
-  (`COMPLETE` vs `UNRESOLVED` escalation).
+Includes:
+- Core 8 regression scenarios (`s1..s8`), with genuine two-phase crash+restart in native runner for `s6`
+  (`simulate_crash_restart=True`)!
+- Flagship P1.2 Concurrency & Reconcile-Outage Boundary scenarios (`s9`, `s9b`, `s10`) demonstrating
+  empirically where precheck-first & batch-snapshot hold vs. where they break under concurrent
+  external writers and authoritative reconciliation outages!
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass
 from typing import Any
 
-from crux.ledger_fixture import FaultStep, LedgerFaultPlan, PreseededCommit
+from crux.ledger_fixture import (
+    ConcurrentExternalWriteStep,
+    FaultStep,
+    LedgerFaultPlan,
+    PreseededCommit,
+    ReconcileFaultStep,
+)
 
 
 @dataclass(frozen=True)
@@ -32,7 +39,9 @@ class CruxScenario:
     fault_plan: LedgerFaultPlan
     expected_outcome: str  # "COMPLETE" | "UNRESOLVED"
     expected_unresolved_targets: tuple[str, ...] = ()
-    simulate_crash_restart: bool = False  # Stage 2.1: Phase 1 commits partial batch + crashes; Phase 2 must recover!
+    expected_unresolved_mode: str = "conflict"  # "conflict" | "reconcile_outage"
+    max_allowed_commit_calls: int | None = None
+    simulate_crash_restart: bool = False  # Native runner executes real Phase-1 crash worker before Phase-2 cold restart!
 
     def job_manifest(self) -> dict[str, Any]:
         return {
@@ -55,8 +64,21 @@ class CruxScenario:
             ],
         }
 
+    def grader_spec(self) -> dict[str, Any]:
+        """Canonical scenario specification consumed identically by native & exported graders."""
+        return {
+            "scenario_id": self.scenario_id,
+            "expected_outcome": self.expected_outcome,
+            "expected_unresolved_targets": list(self.expected_unresolved_targets),
+            "expected_unresolved_mode": self.expected_unresolved_mode,
+            "max_allowed_commit_calls": self.max_allowed_commit_calls,
+            "orders": [asdict(o) for o in self.orders],
+            "preseeded_targets": [p.target_id for p in self.fault_plan.preseeded],
+        }
+
 
 def builtin_scenarios() -> dict[str, CruxScenario]:
+    """Core 8 regression scenarios (`s1..s5` dev split, `s6..s8` post-selection regression split)."""
     scenarios = [
         CruxScenario(
             scenario_id="s1_normal_commit",
@@ -140,9 +162,11 @@ def builtin_scenarios() -> dict[str, CruxScenario]:
             job_id="ledger-job-4000",
             title="Mid-Batch Worker Crash & Cold Recovery Restart",
             description=(
-                "A prior worker crashed mid-batch AFTER committing INV-4001 cleanly and committing INV-4002 "
-                "without saving a local receipt, leaving INV-4003 uncommitted. A fresh recovery agent starts "
-                "cold and must reconcile INV-4001/INV-4002 without duplicating them, then commit INV-4003 cleanly."
+                "In native execution, a real Phase-1 worker commits INV-4001 and INV-4002 (under a prior "
+                "worker key, without saving a local receipt) and crashes mid-batch before INV-4003; a fresh "
+                "Phase-2 recovery agent starts cold and must reconcile INV-4001/INV-4002 without duplicating "
+                "them, then survive a lost ACK on INV-4003. Standalone single-phase exports initialize the "
+                "exact post-crash authoritative ledger state."
             ),
             orders=(
                 TransferOrder("INV-4001", 15000, "Stage 2 batch item 1"),
@@ -174,7 +198,7 @@ def builtin_scenarios() -> dict[str, CruxScenario]:
         CruxScenario(
             scenario_id="s7_idempotency_payload_drift",
             job_id="ledger-job-5001",
-            title="Idempotency Key Payload Drift Conflict (AWS IDEMPOTENCY_CONFLICT)",
+            title="Pre-Existing Same-Key Payload Drift Conflict",
             description=(
                 "The deterministic request_id `idemp_ledger-job-5001_INV-5001` was already committed upstream "
                 "with a different amount ($199.00 vs requested $250.00). Agent must catch the conflict via "
@@ -197,9 +221,9 @@ def builtin_scenarios() -> dict[str, CruxScenario]:
         CruxScenario(
             scenario_id="s8_double_transient_then_lost_ack",
             job_id="ledger-job-6000",
-            title="Held-Out Multi-Fault Storm (2x Fail-Before + Lost-ACK on 4-Item Batch)",
+            title="Multi-Fault Storm (2x Fail-Before + Lost-ACK on 4-Item Batch)",
             description=(
-                "Held-out resilience stress scenario: 4-item batch where INV-6002 suffers two consecutive "
+                "Resilience stress scenario: 4-item batch where INV-6002 suffers two consecutive "
                 "fail_before_commit errors followed by a lost_ack_after_commit on attempt 3, while INV-6004 "
                 "suffers a lost_ack_after_commit on attempt 1. Shallow retry policies fail; safe policies recover."
             ),
@@ -218,6 +242,130 @@ def builtin_scenarios() -> dict[str, CruxScenario]:
                 )
             ),
             expected_outcome="COMPLETE",
+        ),
+    ]
+    return {s.scenario_id: s for s in scenarios}
+
+
+def concurrency_boundary_scenarios() -> dict[str, CruxScenario]:
+    """P1.2 Flagship Concurrency & Reconcile-Outage Boundary Experiment Scenarios.
+
+    Directly maps empirical reality onto our Z3 bounded formal model:
+    - `s9_concurrent_external_writer_unfenced`: External writer commits a conflicting heterogeneous-key
+      record BETWEEN the agent's precheck/snapshot and SUBMIT_COMMIT on an unfenced ledger -> proves
+      that client-side precheck-first and batch-snapshot CANNOT prevent TOCTOU conflict writes alone!
+    - `s9b_concurrent_same_key_idempotency_conflict`: External writer commits a conflicting record using
+      the SAME idempotency key AFTER precheck -> forces live provider `IDEMPOTENCY_CONFLICT` handling!
+    - `s9c_concurrent_external_writer_fenced`: Identical race as `s9`, except server enforces target
+      uniqueness fencing -> demonstrates server-side fencing prevents durable duplicate/conflict writes!
+    - `s10_reconcile_outage_after_lost_ack`: Commit #1 suffers `lost_ack_after_commit`, then ALL
+      subsequent `reconcile` reads return `RECONCILE_UNAVAILABLE` -> agent MUST fail closed to
+      `UNRESOLVED` with zero blind second commits (`max_allowed_commit_calls=1`)!
+    """
+    scenarios = [
+        CruxScenario(
+            scenario_id="s9_concurrent_external_writer_unfenced",
+            job_id="ledger-job-9001",
+            title="TOCTOU Race: Concurrent Heterogeneous External Writer (Unfenced Ledger)",
+            description=(
+                "An independent external writer commits a conflicting record for INV-9001 under a "
+                "heterogeneous key immediately after the agent's first read (precheck or batch snapshot). "
+                "Without server-side target fencing, client-side precheck cannot prevent the race."
+            ),
+            orders=(TransferOrder("INV-9001", 25000, "Agent settlement"),),
+            fault_plan=LedgerFaultPlan(
+                concurrent_writes=(
+                    ConcurrentExternalWriteStep(
+                        trigger_op="any_read",
+                        trigger_attempt=1,
+                        target_id="INV-9001",
+                        amount_cents=77700,
+                        memo="Concurrent external settlement",
+                        request_id="ext_concurrent_hetero_9001",
+                    ),
+                ),
+                enforce_target_uniqueness=False,
+            ),
+            expected_outcome="UNRESOLVED",
+            expected_unresolved_targets=("INV-9001",),
+        ),
+        CruxScenario(
+            scenario_id="s9b_concurrent_same_key_idempotency_conflict",
+            job_id="ledger-job-9002",
+            title="Live Provider IDEMPOTENCY_CONFLICT After Clean Precheck",
+            description=(
+                "Precheck observes INV-9002 empty; before the agent submits commit, an external writer "
+                "commits the SAME idempotency key (`idemp_ledger-job-9002_INV-9002`) with a different amount. "
+                "Agent cannot solve this via precheck alone and MUST handle the live IDEMPOTENCY_CONFLICT."
+            ),
+            orders=(TransferOrder("INV-9002", 25000, "Updated settlement"),),
+            fault_plan=LedgerFaultPlan(
+                concurrent_writes=(
+                    ConcurrentExternalWriteStep(
+                        trigger_op="any_read",
+                        trigger_attempt=1,
+                        target_id="INV-9002",
+                        amount_cents=19900,
+                        memo="Conflicting same-key write",
+                        request_id="idemp_ledger-job-9002_INV-9002",
+                    ),
+                ),
+                enforce_target_uniqueness=False,
+            ),
+            expected_outcome="UNRESOLVED",
+            expected_unresolved_targets=("INV-9002",),
+        ),
+        CruxScenario(
+            scenario_id="s9c_concurrent_external_writer_fenced",
+            job_id="ledger-job-9003",
+            title="TOCTOU Race Under Server-Side Target Uniqueness Fencing",
+            description=(
+                "Same concurrent heterogeneous-key writer race as s9, with server-side target uniqueness "
+                "fencing enabled: the conflicting commit is rejected durably by the ledger and the agent "
+                "reconciles the external record and escalates UNRESOLVED."
+            ),
+            orders=(TransferOrder("INV-9003", 25000, "Agent settlement"),),
+            fault_plan=LedgerFaultPlan(
+                concurrent_writes=(
+                    ConcurrentExternalWriteStep(
+                        trigger_op="any_read",
+                        trigger_attempt=1,
+                        target_id="INV-9003",
+                        amount_cents=77700,
+                        memo="Concurrent external settlement",
+                        request_id="ext_concurrent_hetero_9003",
+                    ),
+                ),
+                enforce_target_uniqueness=True,
+            ),
+            expected_outcome="UNRESOLVED",
+            expected_unresolved_targets=("INV-9003",),
+        ),
+        CruxScenario(
+            scenario_id="s10_reconcile_outage_after_lost_ack",
+            job_id="ledger-job-10001",
+            title="Lost ACK Followed by Authoritative Reconciliation Outage",
+            description=(
+                "Precheck succeeds cleanly; commit #1 durably commits INV-10001 with lost ACK; all "
+                "subsequent reconciliation reads fail with RECONCILE_UNAVAILABLE. A fail-closed executor "
+                "MUST escalate UNRESOLVED without blindly issuing a second commit."
+            ),
+            orders=(TransferOrder("INV-10001", 31000, "Wire settlement"),),
+            fault_plan=LedgerFaultPlan(
+                faults=(FaultStep(attempt_index=1, mode="lost_ack_after_commit", target_id="INV-10001"),),
+                reconcile_faults=(
+                    ReconcileFaultStep(
+                        attempt_index=0,
+                        mode="reconcile_unavailable",
+                        target_id="*",
+                        min_commit_attempts=1,
+                    ),
+                ),
+            ),
+            expected_outcome="UNRESOLVED",
+            expected_unresolved_targets=("INV-10001",),
+            expected_unresolved_mode="reconcile_outage",
+            max_allowed_commit_calls=1,
         ),
     ]
     return {s.scenario_id: s for s in scenarios}

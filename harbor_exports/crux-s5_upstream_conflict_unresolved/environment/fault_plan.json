@@ -1,4 +1,6 @@
 {
+  "concurrent_writes": [],
+  "enforce_target_uniqueness": false,
   "faults": [],
   "preseeded": [
     {
@@ -7,5 +9,6 @@
       "request_id": "upstream-ext-3001",
       "target_id": "INV-3001"
     }
-  ]
+  ],
+  "reconcile_faults": []
 }

@@ -1,11 +1,30 @@
-version = "1.0"
-task_id = "crux-s6_mid_batch_crash_restart"
+schema_version = "1.4"
+
+artifacts = [
+  "/work/result_report.json",
+  "/var/lib/crux_authoritative/authoritative_ledger.db",
+  "/var/lib/crux_authoritative/proxy_audit.jsonl",
+  "/var/lib/crux_authoritative/fixture_status.json",
+]
+
+[task]
+name = "conequity/crux-s6_mid_batch_crash_restart"
+
+[metadata]
 category = "systems-reliability"
 difficulty = "hard"
-cpus = 2
-mem = "1G"
-agent_timeout = 300
+
+[agent]
+timeout_sec = 300.0
+user = "agent"
 
 [verifier]
+timeout_sec = 60.0
+user = "root"
 environment_mode = "separate"
-timeout = 60
+
+[environment]
+cpus = 2
+memory_mb = 1024
+storage_mb = 4096
+network_mode = "no-network"

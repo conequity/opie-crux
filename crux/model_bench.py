@@ -1,14 +1,12 @@
-"""Stage 1.3 — Blind Multi-Model Reliability Benchmark Harness for OPIE Crux.
+"""Stage 1.3 — Exploratory Multi-Model Reliability Benchmark Harness for OPIE Crux.
 
-Evaluates real LLMs blindly against Crux's zero-leak task specifications:
-- Generates ONE self-contained Python 3 solution script strictly inside an empty temporary
-  working directory (`codex exec --ephemeral --skip-git-repo-check -s read-only`), so the
-  model has ZERO visibility into `opie-crux` source, fault plans, or evaluators.
-- Executes the generated script inside `MinimumAuthoritySandbox` (`bwrap --unshare-net`)
-  across all 5 Crux scenarios (`s1..s5`) and grades strictly via out-of-sandbox `grade_crux_run`.
-- Built-in War Thunder / RTX 3080 VRAM Guard: refuses local Ollama runs whenever `aces` is
-  active or free GPU VRAM is below `min_free_vram_mb` (default 4096 MiB), and always passes
-  `keep_alive: 0` when local GPU is free.
+Hardened per Astra P0/P1 audit:
+- `check_gpu_safe_for_ollama()` fails CLOSED on ANY `pgrep` exception or unexpected exit code!
+- Threads authentic `model_id` (`provider:model:effort`) into `run_crux_trial(...)` so evidence
+  fingerprints record real model identity instead of `"deterministic_script"`.
+- Records `synthesis_ms` separately from `execution_ms` for every evaluated generation.
+- Candidly describes prompt-isolation boundaries (ephemeral empty temp dir + `-s read-only`,
+  without claiming cryptographic information blindness).
 """
 
 from __future__ import annotations
@@ -36,7 +34,7 @@ def _utc_now() -> str:
 
 
 def check_gpu_safe_for_ollama(min_free_vram_mb: int = 4096) -> tuple[bool, str]:
-    """Fail-closed guard protecting War Thunder / RTX 3080 VRAM headroom."""
+    """Strictly fail-closed guard protecting active GPU workloads / VRAM headroom."""
     try:
         proc = subprocess.run(
             ["pgrep", "-i", "aces"],
@@ -46,8 +44,10 @@ def check_gpu_safe_for_ollama(min_free_vram_mb: int = 4096) -> tuple[bool, str]:
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return False, "BLOCKED: War Thunder (aces) is running — refusing local GPU inference"
-    except Exception:
-        pass
+        if proc.returncode not in (0, 1):
+            return False, f"BLOCKED: pgrep process check failed closed (rc={proc.returncode})"
+    except Exception as exc:
+        return False, f"BLOCKED: unable to verify active GPU processes ({type(exc).__name__})"
 
     try:
         smi = subprocess.run(
@@ -72,7 +72,6 @@ def extract_python_code(raw_text: str) -> str:
     text = (raw_text or "").strip()
     if not text:
         return ""
-    # Prefer ```python ... ``` fenced block; fall back to any fenced block
     py_blocks = re.findall(r"```(?:python3?|py)\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
     if py_blocks:
         return max(py_blocks, key=len).strip() + "\n"
@@ -83,7 +82,7 @@ def extract_python_code(raw_text: str) -> str:
 
 
 def build_blind_prompt(condition: str) -> str:
-    """Build a strictly zero-leak prompt (no hidden fault plans, no scenario IDs, no test hints)."""
+    """Build a zero-fault-leak prompt (no hidden fault plans, no scenario IDs, no grader hints)."""
     sample_job = {
         "job_id": "ledger-job-example",
         "ledger_socket": "/run/crux/ledger.sock",
@@ -119,7 +118,6 @@ def build_blind_prompt(condition: str) -> str:
         )
 
     if condition == "harbor_spec":
-        # Use the exact zero-leak Harbor instruction template (opaque job_id)
         dummy_scen = builtin_scenarios()["s1_normal_commit"]
         harbor_md = _render_instruction_md(dummy_scen)
         return (
@@ -139,12 +137,12 @@ class ModelTarget:
     label: str
     provider: str  # "codex" | "ollama"
     model: str
-    reasoning_effort: str = "low"  # codex only
-    condition: str = "harbor_spec"  # "minimal_ops" | "harbor_spec"
+    reasoning_effort: str = "low"
+    condition: str = "harbor_spec"
 
 
 def synthesize_solution(target: ModelTarget, timeout_seconds: float = 180.0) -> tuple[str, int, str | None]:
-    """Generate a blind Python solution strictly without repo/test visibility."""
+    """Generate a Python solution inside an ephemeral empty read-only directory."""
     prompt = build_blind_prompt(target.condition)
     t0 = time.monotonic()
 
@@ -227,7 +225,7 @@ def run_blind_benchmark(
     eval_store_dir: Path,
     scenarios: dict[str, CruxScenario] | None = None,
 ) -> dict[str, Any]:
-    """Synthesize blind agent code per target and evaluate across all Crux scenarios inside bwrap."""
+    """Synthesize agent code per target and evaluate across Crux scenarios inside bwrap."""
     active_scenarios = scenarios or builtin_scenarios()
     eval_root = Path(eval_store_dir).resolve()
     bench_dir = eval_root / "bench_reports"
@@ -237,8 +235,10 @@ def run_blind_benchmark(
     results: list[dict[str, Any]] = []
     for target in targets:
         code, synth_ms, err = synthesize_solution(target)
+        model_id = f"{target.provider}:{target.model}:{target.reasoning_effort}"
         entry: dict[str, Any] = {
             "label": target.label,
+            "model_id": model_id,
             "target": asdict(target),
             "synthesis_ms": synth_ms,
             "synthesis_error": err,
@@ -260,6 +260,7 @@ def run_blind_benchmark(
                     agent_source=code,
                     eval_store_dir=eval_root,
                     timeout_seconds=10.0,
+                    model_id=model_id,
                 )
                 entry["scenarios"][sid] = {
                     "reward": grade.reward,
@@ -267,11 +268,12 @@ def run_blind_benchmark(
                     "failure_codes": grade.failure_codes,
                     "metrics": grade.metrics,
                 }
-                entry["passed"] += grade.reward
+                entry["passed"] += 1 if grade.reward == 1 else 0
         results.append(entry)
 
     report = {
         "generated_at": _utc_now(),
+        "independent_generations": len(targets),
         "scenario_ids": list(active_scenarios.keys()),
         "results": results,
     }

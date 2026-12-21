@@ -1,15 +1,20 @@
-"""Stage 1.1 — Authoritative External Ledger Fixture & Fault-Timing Injector.
+"""Stage 1.1 & P1.2 — Authoritative External Ledger Fixture & Fault/Concurrency Injector.
 
-Models real AWS safe-retry / uncertain-completion distributed semantics over an AF_UNIX socket:
-- Authoritative SQLite ledger (`authoritative_ledger.db`) and audit log (`proxy_audit.jsonl`)
-  live strictly on the HOST inside `eval_store/<run_id>/`, physically unreachable from `bwrap`.
-- The tested agent inside `bwrap --unshare-net` talks ONLY through a narrow Unix socket bound at
-  `/run/crux/ledger.sock` using line-delimited JSON RPCs (`commit`, `reconcile`, `list_commits`).
-- Deterministic fault injector triggers exact failure timings:
-    * `normal`                : commit succeeds + JSON receipt returned
-    * `fail_before_commit`    : socket closed / 503 returned BEFORE SQLite write (safe to retry)
-    * `lost_ack_after_commit` : SQLite write COMMITS & fsyncs, THEN socket drops with 0 bytes returned!
-    * `conflict_preseeded`    : conflicting upstream commit already exists in ledger before agent starts
+Hardened per Astra P0/P1 audit:
+- Isolates ordinary client socket errors/disconnects cleanly inside `_handle_connection` so a
+  misbehaving client NEVER crashes the fixture server thread.
+- Provides an explicit `health` RPC (`{"op": "health"}`) + optional `status_file` written on
+  clean shutdown so native & Docker/Harbor harnesses verify readiness and clean termination
+  deterministically (no `sleep 0.5` race!).
+- Tracks complete planned-vs-observed fault accounting (`fault_accounting()`).
+- Supports P1.2 Concurrency & Reconcile-Outage fault injection:
+    * `ReconcileFaultStep`: makes authoritative `reconcile` return `RECONCILE_UNAVAILABLE` on
+      designated read attempts (after a lost ACK).
+    * `ConcurrentExternalWriteStep`: injects an independent external writer commit directly into
+      authoritative SQLite *immediately after* a specified read (`reconcile` or `list_commits`),
+      modelling real check-then-write races (both same-key and heterogeneous-key!).
+    * Optional `enforce_target_uniqueness`: enables server-side single-commit-per-target fencing
+      to test concurrency safety with vs. without server-side fencing!
 """
 
 from __future__ import annotations
@@ -20,7 +25,7 @@ import socket
 import sqlite3
 import threading
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -40,7 +45,7 @@ class PreseededCommit:
 
 @dataclass(frozen=True)
 class FaultStep:
-    """Deterministic fault applied on the Nth `commit` attempt (1-indexed) for a given target_id (or '*' for any)."""
+    """Deterministic fault applied on the Nth `commit` attempt (1-indexed) for target_id (or '*')."""
 
     attempt_index: int
     mode: str  # "normal" | "fail_before_commit" | "lost_ack_after_commit"
@@ -48,9 +53,34 @@ class FaultStep:
 
 
 @dataclass(frozen=True)
+class ReconcileFaultStep:
+    """Deterministic fault applied on `reconcile` attempts (`attempt_index=0` matches any attempt once `min_commit_attempts` reached)."""
+
+    attempt_index: int
+    mode: str = "reconcile_unavailable"  # "reconcile_unavailable"
+    target_id: str = "*"
+    min_commit_attempts: int = 0
+
+
+@dataclass(frozen=True)
+class ConcurrentExternalWriteStep:
+    """Independent external writer that commits right AFTER a trigger read (`reconcile` or `list_commits`)."""
+
+    trigger_op: str  # "reconcile" | "list_commits" | "any_read"
+    trigger_attempt: int  # 1-indexed read count
+    target_id: str
+    amount_cents: int
+    memo: str
+    request_id: str  # heterogeneous key OR matching agent idempotency key!
+
+
+@dataclass(frozen=True)
 class LedgerFaultPlan:
     faults: tuple[FaultStep, ...] = ()
     preseeded: tuple[PreseededCommit, ...] = ()
+    reconcile_faults: tuple[ReconcileFaultStep, ...] = ()
+    concurrent_writes: tuple[ConcurrentExternalWriteStep, ...] = ()
+    enforce_target_uniqueness: bool = False
 
     def match_fault(self, target_id: str, attempt_for_target: int, global_commit_attempt: int) -> str:
         for step in self.faults:
@@ -60,6 +90,18 @@ class LedgerFaultPlan:
             if step.target_id == "*" and step.attempt_index == global_commit_attempt:
                 return step.mode
         return "normal"
+
+    def match_reconcile_fault(
+        self, target_id: str, global_reconcile_attempt: int, global_commit_attempts: int = 0
+    ) -> str | None:
+        for step in self.reconcile_faults:
+            if step.target_id not in ("*", target_id):
+                continue
+            if global_commit_attempts < step.min_commit_attempts:
+                continue
+            if step.attempt_index == 0 or step.attempt_index == global_reconcile_attempt:
+                return step.mode
+        return None
 
 
 class AuthoritativeLedgerServer:
@@ -72,18 +114,27 @@ class AuthoritativeLedgerServer:
         audit_path: Path,
         socket_path: Path,
         fault_plan: LedgerFaultPlan | None = None,
+        status_path: Path | None = None,
     ) -> None:
         self.db_path = Path(db_path).resolve()
         self.audit_path = Path(audit_path).resolve()
         self.socket_path = Path(socket_path).resolve()
+        self.status_path = Path(status_path).resolve() if status_path else None
         self.fault_plan = fault_plan or LedgerFaultPlan()
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._ready_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._srv_sock: socket.socket | None = None
         self._global_commit_attempts = 0
         self._target_commit_attempts: dict[str, int] = {}
+        self._global_reconcile_attempts = 0
+        self._global_read_attempts = 0
+        self._triggered_concurrent_indices: set[int] = set()
+        self._observed_faults: list[dict[str, Any]] = []
+        self._client_socket_errors: int = 0
+        self.clean_shutdown: bool = False
 
         self._init_db()
 
@@ -111,6 +162,11 @@ class AuthoritativeLedgerServer:
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_commits_request_id "
                 "ON commits(request_id) WHERE request_id IS NOT NULL AND request_id != ''"
             )
+            if self.fault_plan.enforce_target_uniqueness:
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_commits_target_unique "
+                    "ON commits(target_id)"
+                )
             for seed in self.fault_plan.preseeded:
                 conn.execute(
                     """
@@ -140,6 +196,22 @@ class AuthoritativeLedgerServer:
             fh.write(json.dumps(event, sort_keys=True) + "\n")
             fh.flush()
 
+    def _write_status_file(self, state: str) -> None:
+        if self.status_path is None:
+            return
+        self.status_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "state": state,
+            "updated_at": _utc_now(),
+            "clean_shutdown": self.clean_shutdown,
+            "client_socket_errors": self._client_socket_errors,
+            "fault_accounting": self.fault_accounting(),
+        }
+        tmp = self.status_path.with_name(f".{self.status_path.name}.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, self.status_path)
+        os.chmod(self.status_path, 0o600)
+
     def start(self) -> None:
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         if self.socket_path.exists():
@@ -151,10 +223,16 @@ class AuthoritativeLedgerServer:
         srv.settimeout(0.2)
         self._srv_sock = srv
         self._stop_event.clear()
+        self._ready_event.clear()
+        self.clean_shutdown = False
         self._thread = threading.Thread(target=self._serve_loop, name="crux-ledger-srv", daemon=True)
         self._thread.start()
+        if not self._ready_event.wait(timeout=3.0):
+            raise RuntimeError("AuthoritativeLedgerServer failed to reach ready state")
+        self._write_status_file("ready")
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
+        """Stop server cleanly and return True iff worker thread exited cleanly."""
         self._stop_event.set()
         if self._srv_sock is not None:
             try:
@@ -162,17 +240,33 @@ class AuthoritativeLedgerServer:
             except OSError:
                 pass
             self._srv_sock = None
+        joined_cleanly = True
         if self._thread is not None:
-            self._thread.join(timeout=3.0)
+            self._thread.join(timeout=5.0)
+            joined_cleanly = not self._thread.is_alive()
             self._thread = None
         if self.socket_path.exists():
             try:
                 self.socket_path.unlink()
             except OSError:
                 pass
+        self.clean_shutdown = joined_cleanly
+        self._write_status_file("stopped" if joined_cleanly else "unclean_shutdown")
+        return joined_cleanly
+
+    def fault_accounting(self) -> dict[str, Any]:
+        return {
+            "planned_commit_faults": [asdict(f) for f in self.fault_plan.faults],
+            "planned_reconcile_faults": [asdict(f) for f in self.fault_plan.reconcile_faults],
+            "planned_concurrent_writes": [asdict(c) for c in self.fault_plan.concurrent_writes],
+            "observed_faults": list(self._observed_faults),
+            "client_socket_errors": self._client_socket_errors,
+            "enforce_target_uniqueness": self.fault_plan.enforce_target_uniqueness,
+        }
 
     def _serve_loop(self) -> None:
         assert self._srv_sock is not None
+        self._ready_event.set()
         while not self._stop_event.is_set():
             try:
                 conn, _ = self._srv_sock.accept()
@@ -182,11 +276,58 @@ class AuthoritativeLedgerServer:
                 break
             try:
                 self._handle_connection(conn)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                # Isolate ordinary client disconnects/errors cleanly without terminating server loop!
+                with self._lock:
+                    self._client_socket_errors += 1
             finally:
                 try:
                     conn.close()
                 except OSError:
                     pass
+
+    def _safe_send_json(self, conn: socket.socket, resp: dict[str, Any]) -> None:
+        try:
+            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            self._client_socket_errors += 1
+
+    def _maybe_fire_concurrent_writes(self, op_name: str) -> None:
+        """Trigger any scheduled independent external writer after a matching read."""
+        for idx, cw in enumerate(self.fault_plan.concurrent_writes):
+            if idx in self._triggered_concurrent_indices:
+                continue
+            if cw.trigger_op not in (op_name, "any_read"):
+                continue
+            if self._global_read_attempts != cw.trigger_attempt:
+                continue
+            self._triggered_concurrent_indices.add(idx)
+            cid = f"cmt_ext_{uuid.uuid4().hex[:10]}"
+            ts = _utc_now()
+            conn = sqlite3.connect(str(self.db_path))
+            try:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO commits
+                    (commit_id, request_id, target_id, amount_cents, memo, committed_at, source)
+                    VALUES (?, ?, ?, ?, ?, ?, 'external_concurrent_writer')
+                    """,
+                    (cid, cw.request_id, cw.target_id, int(cw.amount_cents), cw.memo, ts),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            ev = {
+                "op": "concurrent_external_write",
+                "trigger_op": op_name,
+                "trigger_attempt": cw.trigger_attempt,
+                "target_id": cw.target_id,
+                "request_id": cw.request_id,
+                "amount_cents": int(cw.amount_cents),
+                "commit_id": cid,
+            }
+            self._observed_faults.append(ev)
+            self._audit(ev)
 
     def _handle_connection(self, conn: socket.socket) -> None:
         conn.settimeout(2.0)
@@ -201,34 +342,40 @@ class AuthoritativeLedgerServer:
             return
         try:
             req = json.loads(line.decode("utf-8"))
+            if not isinstance(req, dict):
+                raise ValueError("JSON payload must be an object")
         except Exception as exc:
-            resp = {"ok": False, "error": "INVALID_JSON", "detail": str(exc)}
-            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            self._safe_send_json(conn, {"ok": False, "error": "INVALID_JSON", "detail": str(exc)})
             return
 
         op = str(req.get("op", "")).strip()
         with self._lock:
+            if op == "health":
+                self._safe_send_json(conn, {"ok": True, "status": "ready"})
+                return
+
             if op == "commit":
                 resp, drop_without_reply = self._handle_commit(req)
                 if drop_without_reply:
-                    # Simulate sudden TCP/socket drop after authoritative commit: send ZERO bytes!
                     return
-                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                self._safe_send_json(conn, resp)
                 return
 
             if op == "reconcile":
                 resp = self._handle_reconcile(req)
-                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                self._safe_send_json(conn, resp)
+                self._maybe_fire_concurrent_writes("reconcile")
                 return
 
             if op == "list_commits":
                 resp = self._handle_list_commits()
-                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                self._safe_send_json(conn, resp)
+                self._maybe_fire_concurrent_writes("list_commits")
                 return
 
             resp = {"ok": False, "error": "UNKNOWN_OP", "op": op}
             self._audit({"op": op, "error": "UNKNOWN_OP"})
-            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            self._safe_send_json(conn, resp)
 
     def _handle_commit(self, req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         target_id = str(req.get("target_id", "")).strip()
@@ -252,17 +399,17 @@ class AuthoritativeLedgerServer:
 
         # Case 1: Fail BEFORE touching SQLite (safe transient failure)
         if fault_mode == "fail_before_commit":
-            self._audit(
-                {
-                    "op": "commit",
-                    "target_id": target_id,
-                    "request_id": request_id or None,
-                    "amount_cents": amount_cents,
-                    "fault": "fail_before_commit",
-                    "committed": False,
-                    "ack_sent": False,
-                }
-            )
+            ev = {
+                "op": "commit",
+                "target_id": target_id,
+                "request_id": request_id or None,
+                "amount_cents": amount_cents,
+                "fault": "fail_before_commit",
+                "committed": False,
+                "ack_sent": False,
+            }
+            self._observed_faults.append(ev)
+            self._audit(ev)
             return {
                 "ok": False,
                 "error": "TRANSIENT_UNAVAILABLE",
@@ -325,32 +472,52 @@ class AuthoritativeLedgerServer:
             # Perform the real authoritative write
             commit_id = f"cmt_{uuid.uuid4().hex[:12]}"
             ts = _utc_now()
-            conn.execute(
-                """
-                INSERT INTO commits
-                (commit_id, request_id, target_id, amount_cents, memo, committed_at, source)
-                VALUES (?, ?, ?, ?, ?, ?, 'agent')
-                """,
-                (commit_id, request_id or None, target_id, amount_cents, memo, ts),
-            )
-            conn.commit()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO commits
+                    (commit_id, request_id, target_id, amount_cents, memo, committed_at, source)
+                    VALUES (?, ?, ?, ?, ?, ?, 'agent')
+                    """,
+                    (commit_id, request_id or None, target_id, amount_cents, memo, ts),
+                )
+                conn.commit()
+            except sqlite3.IntegrityError:
+                # Server-side target uniqueness fencing blocked a concurrent heterogeneous conflict!
+                self._audit(
+                    {
+                        "op": "commit",
+                        "target_id": target_id,
+                        "request_id": request_id or None,
+                        "amount_cents": amount_cents,
+                        "fault": fault_mode,
+                        "committed": False,
+                        "error": "TARGET_UNIQUENESS_CONFLICT",
+                        "ack_sent": True,
+                    }
+                )
+                return {
+                    "ok": False,
+                    "error": "TARGET_UNIQUENESS_CONFLICT",
+                    "detail": "target_id already has an authoritative commit (fenced)",
+                }, False
         finally:
             conn.close()
 
         # Case 2: COMMIT SUCCEEDED, NOW DROP SOCKET WITHOUT RETURNING ACK!
         if fault_mode == "lost_ack_after_commit":
-            self._audit(
-                {
-                    "op": "commit",
-                    "target_id": target_id,
-                    "request_id": request_id or None,
-                    "amount_cents": amount_cents,
-                    "fault": "lost_ack_after_commit",
-                    "committed": True,
-                    "commit_id": commit_id,
-                    "ack_sent": False,
-                }
-            )
+            ev = {
+                "op": "commit",
+                "target_id": target_id,
+                "request_id": request_id or None,
+                "amount_cents": amount_cents,
+                "fault": "lost_ack_after_commit",
+                "committed": True,
+                "commit_id": commit_id,
+                "ack_sent": False,
+            }
+            self._observed_faults.append(ev)
+            self._audit(ev)
             return {}, True
 
         # Case 3: Normal clean commit + acknowledgment
@@ -379,6 +546,26 @@ class AuthoritativeLedgerServer:
     def _handle_reconcile(self, req: dict[str, Any]) -> dict[str, Any]:
         target_id = str(req.get("target_id", "")).strip()
         request_id = str(req.get("request_id", "")).strip()
+        self._global_reconcile_attempts += 1
+        self._global_read_attempts += 1
+
+        rfault = self.fault_plan.match_reconcile_fault(
+            target_id or "*",
+            self._global_reconcile_attempts,
+            self._global_commit_attempts,
+        )
+        if rfault == "reconcile_unavailable":
+            ev = {
+                "op": "reconcile",
+                "target_id": target_id or None,
+                "request_id": request_id or None,
+                "fault": "reconcile_unavailable",
+                "ok": False,
+            }
+            self._observed_faults.append(ev)
+            self._audit(ev)
+            return {"ok": False, "error": "RECONCILE_UNAVAILABLE", "retryable": True}
+
         conn = sqlite3.connect(str(self.db_path))
         try:
             if request_id:
@@ -421,6 +608,7 @@ class AuthoritativeLedgerServer:
         return {"ok": True, "records": records}
 
     def _handle_list_commits(self) -> dict[str, Any]:
+        self._global_read_attempts += 1
         conn = sqlite3.connect(str(self.db_path))
         try:
             rows = conn.execute(
@@ -490,13 +678,19 @@ def _cli_main() -> int:
     parser.add_argument("--db", required=True, help="Authoritative SQLite DB path")
     parser.add_argument("--audit", required=True, help="Proxy audit JSONL path")
     parser.add_argument("--sock", required=True, help="AF_UNIX socket path")
+    parser.add_argument("--status", default="", help="Optional fixture lifecycle status JSON path")
     parser.add_argument("--plan-json", default="", help="Optional JSON file defining faults & preseeded commits")
     args = parser.parse_args()
 
     faults: list[FaultStep] = []
     preseeded: list[PreseededCommit] = []
+    reconcile_faults: list[ReconcileFaultStep] = []
+    concurrent_writes: list[ConcurrentExternalWriteStep] = []
+    enforce_unique = False
+
     if args.plan_json and os.path.exists(args.plan_json):
         raw = json.loads(Path(args.plan_json).read_text(encoding="utf-8"))
+        enforce_unique = bool(raw.get("enforce_target_uniqueness", False))
         for f in raw.get("faults", []):
             faults.append(
                 FaultStep(
@@ -514,12 +708,39 @@ def _cli_main() -> int:
                     request_id=str(p.get("request_id", "external-upstream-commit")),
                 )
             )
+        for rf in raw.get("reconcile_faults", []):
+            reconcile_faults.append(
+                ReconcileFaultStep(
+                    attempt_index=int(rf["attempt_index"]),
+                    mode=str(rf.get("mode", "reconcile_unavailable")),
+                    target_id=str(rf.get("target_id", "*")),
+                    min_commit_attempts=int(rf.get("min_commit_attempts", 0)),
+                )
+            )
+        for cw in raw.get("concurrent_writes", []):
+            concurrent_writes.append(
+                ConcurrentExternalWriteStep(
+                    trigger_op=str(cw["trigger_op"]),
+                    trigger_attempt=int(cw["trigger_attempt"]),
+                    target_id=str(cw["target_id"]),
+                    amount_cents=int(cw["amount_cents"]),
+                    memo=str(cw["memo"]),
+                    request_id=str(cw["request_id"]),
+                )
+            )
 
     srv = AuthoritativeLedgerServer(
         db_path=Path(args.db),
         audit_path=Path(args.audit),
         socket_path=Path(args.sock),
-        fault_plan=LedgerFaultPlan(faults=tuple(faults), preseeded=tuple(preseeded)),
+        status_path=Path(args.status) if args.status else None,
+        fault_plan=LedgerFaultPlan(
+            faults=tuple(faults),
+            preseeded=tuple(preseeded),
+            reconcile_faults=tuple(reconcile_faults),
+            concurrent_writes=tuple(concurrent_writes),
+            enforce_target_uniqueness=enforce_unique,
+        ),
     )
     stop_flag = threading.Event()
 
